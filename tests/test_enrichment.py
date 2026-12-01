@@ -1,0 +1,68 @@
+import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
+
+from opencti_mcp.core.common import ToolError
+from opencti_mcp.services.write import WritePolicy, WriteService
+
+DRAFT = '9bf06210-446c-4ef4-b727-25292da7a278'
+
+
+class EnrichmentTests(unittest.TestCase):
+    def run_tool(self, *, enabled=False, **flags):
+        service = WriteService(SimpleNamespace(settings=None), WritePolicy(enabled))
+        return service.enrich_draft_observables(DRAFT, 'Hygiene', **flags)
+
+    @staticmethod
+    def response(query, variables):
+        if 'draftWorkspaceEntities' in query:
+            after = variables['after']
+            types = ['Domain-Name', 'IPv4-Addr', 'StixFile'] if after else ['Domain-Name']
+            return {'draftWorkspace': {'id': DRAFT, 'draft_status': 'open'}, 'draftWorkspaceEntities': {
+                'pageInfo': {'hasNextPage': not after, 'endCursor': 'next'},
+                'edges': [{'node': {'id': kind, 'entity_type': kind, 'draftVersion': {'draft_operation': 'create'}}} for kind in types],
+            }}
+        if 'enrichmentConnectors' in query:
+            return {'enrichmentConnectors': [{'id': 'hygiene-123', 'name': 'Hygiene', 'active': True}] if variables['type'] == 'Domain-Name' else []}
+        return {'stixCoreObjectEdit': {'askEnrichment': {'id': 'work-123'}}}
+
+    def test_preview_paginates_deduplicates_and_filters_by_connector(self):
+        with patch.object(WriteService, '_draft_graphql', side_effect=lambda draft, q, v: self.response(q, v)) as call:
+            result = self.run_tool()
+        self.assertEqual([x['observable_id'] for x in result['items'] if x['status'] == 'planned'], ['Domain-Name'])
+        self.assertEqual([x['observable_id'] for x in result['items'] if x['status'] == 'unsupported'], ['IPv4-Addr'])
+        self.assertTrue(all(c.args[0] == DRAFT and 'mutation' not in c.args[1] for c in call.call_args_list))
+
+    def test_write_disabled_and_confirmation_are_enforced_before_network(self):
+        for enabled, confirm, code in [(False, True, 'WRITE_DISABLED'), (True, False, 'CONFIRMATION_REQUIRED')]:
+            with self.subTest(code=code), self.assertRaises(ToolError) as error:
+                self.run_tool(enabled=enabled, dry_run=False, confirm=confirm)
+            self.assertEqual(error.exception.code, code)
+
+    def test_confirmed_call_returns_work_id(self):
+        with patch.object(WriteService, '_draft_graphql', side_effect=lambda draft, q, v: self.response(q, v)) as call:
+            result = self.run_tool(enabled=True, dry_run=False, confirm=True)
+        self.assertEqual(result['items'][0]['work_id'], 'work-123')
+        mutations = [c.args for c in call.call_args_list if 'mutation' in c.args[1]]
+        self.assertEqual(len(mutations), 1)
+        self.assertEqual(mutations[0][0], DRAFT)
+        self.assertEqual(mutations[0][2], {'id': 'Domain-Name', 'connector': 'hygiene-123'})
+
+    def test_domain_only_restricts_selected_types(self):
+        with patch.object(WriteService, '_draft_graphql', side_effect=lambda draft, q, v: self.response(q, v)):
+            result = self.run_tool(domain_only=True)
+        self.assertEqual([x['observable_id'] for x in result['items']], ['Domain-Name'])
+        self.assertEqual(result['counts'], {'planned': 1, 'unsupported': 0, 'queued': 0, 'unconfirmed': 0})
+
+    def test_ip_only_restricts_selected_types(self):
+        with patch.object(WriteService, '_draft_graphql', side_effect=lambda draft, q, v: self.response(q, v)):
+            result = self.run_tool(ip_only=True)
+        self.assertEqual([x['observable_id'] for x in result['items']], ['IPv4-Addr'])
+        self.assertEqual(result['counts'], {'planned': 0, 'unsupported': 1, 'queued': 0, 'unconfirmed': 0})
+
+    def test_ip_only_and_domain_only_are_mutually_exclusive(self):
+        with patch.object(WriteService, '_draft_graphql') as call:
+            with self.assertRaises(ToolError) as error:
+                self.run_tool(ip_only=True, domain_only=True)
+        self.assertEqual(error.exception.code, 'INVALID_ARGUMENTS')
+        self.assertEqual(call.call_count, 0)
