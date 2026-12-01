@@ -12,4 +12,19 @@
 
 Compose подключает MCP-контейнер к существующей сети OpenCTI на удалённом хосте. В `.env` на этом хосте задайте `OPENCTI_DOCKER_NETWORK` с именем сети, `OPENCTI_URL` с адресом по Docker DNS и `OPENCTI_API_TOKEN` с токеном отдельной учётной записи OpenCTI для чтения. Если внутренний адрес использует HTTP, задайте `OPENCTI_ALLOW_HTTP=true`.
 
-Текущая конфигурация рассчитана на транспорт `stdio`. Соберите образ командой `docker compose build opencti-mcp`. MCP-клиент на этом же хосте может запустить сервер командой `docker compose run --rm -T opencti-mcp`. Порт на хосте не публикуется.
+Docker Compose запускает MCP по Streamable HTTP на `/mcp`. Добавьте в `.env` отдельный токен для MCP-клиента, сгенерированный командой `openssl rand -hex 32`.
+
+Для прямого доступа из доверенной сети укажите IP Docker-хоста, на котором должен слушать порт, и значение HTTP-заголовка `Host`, с которым будет обращаться клиент. Например:
+
+```dotenv
+OPENCTI_MCP_BIND_IP=192.0.2.10
+OPENCTI_MCP_HTTP_PORT=8000
+OPENCTI_MCP_HTTP_HOST=192.0.2.10:8000
+OPENCTI_MCP_HTTP_TOKEN=<сгенерированный токен>
+```
+
+Запустите `docker compose up -d --build opencti-mcp`. В MCP-клиенте выберите Streamable HTTP, задайте URL `http://192.0.2.10:8000/mcp` и заголовок `Authorization: Bearer <сгенерированный токен>`.
+
+Для доступа через интернет оставьте привязку порта к `127.0.0.1` и настройте HTTPS на обратном прокси на Docker-хосте. Передайте заголовки `Authorization` и `Host` от клиента и укажите внешний домен в `OPENCTI_MCP_HTTP_HOST`.
+
+Для клиентов с `stdio` остаётся команда `docker compose run --rm -T -e OPENCTI_MCP_TRANSPORT=stdio opencti-mcp`.

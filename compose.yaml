@@ -3,6 +3,10 @@ services:
     build: .
     env_file:
       - .env
+    environment:
+      OPENCTI_MCP_TRANSPORT: streamable-http
+    ports:
+      - "${OPENCTI_MCP_BIND_IP:-127.0.0.1}:${OPENCTI_MCP_HTTP_PORT:-8000}:8000"
     stdin_open: true
     networks:
       - opencti
