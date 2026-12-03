@@ -28,6 +28,16 @@
 
 Профили, целевые страны и отрасли и ландшафт поддерживают `limit` и `cursor`. Счётчики ландшафта относятся к текущей странице связей.
 
+## MITRE ATT&CK
+
+- `get_attack_technique(technique_id)` ищет точный MITRE ID, например `T1059.001`. `search_attack_techniques(query)` ищет по названию или точному ID. Результаты включают тактики, платформы, статус отзыва и родительский MITRE ID подтехники.
+- Для обзора группировки вызовите `get_entity_ttps(entity_id, include_defenses=true)`. Ответ включает техники по связям `uses`, меры по `mitigates` и связанные правила обнаружения по `indicates`. Правила содержат тип, исходное выражение и статус отзыва. Для техник и мер с правилами используются отдельные признаки усечения.
+- `get_actors_by_technique`, `get_malware_by_technique`, `get_technique_mitigations` и `get_detection_rules_by_technique` принимают MITRE ID и возвращают страницу связей с ID для проверки. При фильтрации записей продолжайте по `pagination.next_cursor`, даже если текущая страница пуста.
+- `get_attack_matrix(entity_ids, domain)` строит матрицу по тактикам для внутренних ID OpenCTI и поддерживает пагинацию. `compare_ttp_profiles(entity_a_id, entity_b_id)` сравнивает две выборки техник по MITRE ID.
+- `export_attack_navigator(entity_ids, name, domain)` возвращает слой 4.5 в поле `data`. Сохраните содержимое `data` как JSON и импортируйте этот файл в Navigator. Оценка равна числу выбранных сущностей со связью на технику. Метаданные слоя показывают, когда достигнут лимит связей или когда для части техник отсутствует привязка к домену.
+
+Для матрицы и экспорта доступны `enterprise-attack`, `mobile-attack` и `ics-attack`. Сопоставление техник с тактиками использует разметку ATT&CK в OpenCTI.
+
 ## Справочники и метаданные
 
 - Перед вызовом `create_indicator`, `create_observable`, `create_relationship` или `prepare_incident_ioc_draft` подберите маркировку через `list_marking_definitions(search="TLP")` и передайте её `id` в `marking_ids`. Список учитывает разрешённые маркировки подключённой учётной записи.

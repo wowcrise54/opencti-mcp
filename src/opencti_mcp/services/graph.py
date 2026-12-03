@@ -5,9 +5,29 @@ from __future__ import annotations
 from collections import Counter, deque
 from typing import Any, Literal
 
-from opencti_mcp.core.common import ToolError
+from opencti_mcp.core.common import ToolError, unpack_page, validate_page
 
 Direction = Literal["both", "incoming", "outgoing"]
+
+
+def list_core_relationships(factory, kinds, limit, cursor, fields, **filters):
+    """Fetch one page with the fields needed by the calling CTI projection."""
+    validate_page(limit, cursor)
+    raw = factory.create().stix_core_relationship.list(
+        relationship_type=list(kinds),
+        customAttributes=fields,
+        first=limit,
+        after=cursor,
+        withPagination=True,
+        getAll=False,
+        **filters,
+    )
+    items, pagination = unpack_page(raw)
+    edges = [
+        edge for edge in items
+        if edge.get("id") and (edge.get("from") or {}).get("id") and (edge.get("to") or {}).get("id")
+    ]
+    return edges, pagination
 
 _RELATIONSHIPS_QUERY = """
 query MCPRelationships(

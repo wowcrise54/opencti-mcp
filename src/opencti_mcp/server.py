@@ -10,11 +10,13 @@ from starlette.responses import Response
 
 from opencti_mcp.config import Settings
 from opencti_mcp.infrastructure.client import OpenCTIClientFactory
+from opencti_mcp.services.attack import AttackService
 from opencti_mcp.services.cti import CTIService
 from opencti_mcp.services.graph import GraphService
 from opencti_mcp.services.intelligence import IntelligenceService
 from opencti_mcp.services.ioc import IoCService
 from opencti_mcp.services.write import WritePolicy, WriteService
+from opencti_mcp.tools.attack import register_attack_tools
 from opencti_mcp.tools.cti import register_cti_tools
 from opencti_mcp.tools.drafts import register_draft_tools
 from opencti_mcp.tools.graph import register_graph_tools
@@ -31,6 +33,7 @@ def create_server(settings: Settings | None = None) -> MCPServer:
     register_read_tools(server, intelligence, IoCService(factory))
     register_graph_tools(server, GraphService(factory, intelligence))
     register_cti_tools(server, CTIService(factory, intelligence))
+    register_attack_tools(server, AttackService(factory, intelligence))
     register_draft_tools(server, factory)
     register_platform_tools(server, factory)
     write = WriteService(factory, WritePolicy.from_env())

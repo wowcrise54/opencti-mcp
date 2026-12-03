@@ -1,6 +1,7 @@
 """Read-only, bounded projections of OpenCTI relationships."""
 
-from opencti_mcp.core.common import ToolError, text_arg, unpack_page, validate_page
+from opencti_mcp.core.common import ToolError, text_arg
+from opencti_mcp.services.graph import list_core_relationships
 from opencti_mcp.services.intelligence import parse_date
 
 THREAT_ACTORS = ("Threat-Actor-Group", "Threat-Actor-Individual")
@@ -90,22 +91,7 @@ class CTIService:
         return entity
 
     def _relationships(self, kinds, limit, cursor=None, **filters):
-        validate_page(limit, cursor)
-        raw = self.factory.create().stix_core_relationship.list(
-            relationship_type=list(kinds),
-            customAttributes=RELATION_FIELDS,
-            first=limit,
-            after=cursor,
-            withPagination=True,
-            getAll=False,
-            **filters,
-        )
-        items, pagination = unpack_page(raw)
-        edges = [
-            edge for edge in items
-            if edge.get("id") and (edge.get("from") or {}).get("id") and (edge.get("to") or {}).get("id")
-        ]
-        return edges, pagination
+        return list_core_relationships(self.factory, kinds, limit, cursor, RELATION_FIELDS, **filters)
 
     def profile(self, entity_id, allowed_types, limit, cursor=None):
         entity = self._entity(entity_id, allowed_types, extra_fields=PROFILE_FIELDS)
