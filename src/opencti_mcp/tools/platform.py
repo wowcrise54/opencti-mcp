@@ -1,6 +1,24 @@
-from mcp.server import MCPServer
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from mcp.server import MCPServer
 
 from opencti_mcp.core.common import ToolError, execute, text_arg
+
+
+def read_work(client, work_id: str) -> dict:
+    result = client.query(
+        """query WorkStatus($id: ID!) {
+            work(id: $id) { id status processed_time completed_time errors { message } }
+        }""",
+        {"id": work_id},
+    )
+    work = result["data"]["work"]
+    if work is None:
+        raise ToolError("NOT_FOUND", "OpenCTI returned no accessible result")
+    return {"data": work}
 
 
 def register_platform_tools(mcp: MCPServer, factory) -> None:
@@ -14,12 +32,10 @@ def register_platform_tools(mcp: MCPServer, factory) -> None:
     @mcp.tool()
     def get_work_status(work_id: str) -> dict:
         """Check an OpenCTI work ID, including jobs returned by commit_draft."""
-        return execute(lambda: read(
-            """query WorkStatus($id: ID!) {
-                work(id: $id) { id status processed_time completed_time errors { message } }
-            }""",
-            "work", {"id": text_arg(work_id, "work_id", 512)},
-        ))
+        def operation():
+            return read_work(factory.create(), text_arg(work_id, "work_id", 512))
+
+        return execute(operation)
 
     @mcp.tool()
     def get_opencti_score(entity_id: str) -> dict:

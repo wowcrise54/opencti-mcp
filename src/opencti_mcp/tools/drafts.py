@@ -1,11 +1,24 @@
-from typing import Literal
+from __future__ import annotations
 
-from mcp.server import MCPServer
+from collections import Counter
+from typing import TYPE_CHECKING, Literal
+
+if TYPE_CHECKING:
+    from mcp.server import MCPServer
 
 from opencti_mcp.core.common import ToolError, execute, text_arg, validate_page
+from opencti_mcp.tools.platform import read_work
 
 _FIELDS = "id name description draft_status created_at processingCount"
 _PAGE = "pageInfo { hasNextPage endCursor globalCount }"
+_DRAFT_DETAILS = """
+    ... on StixCoreObject { objectLabel { id value } }
+    draftVersion { draft_operation }
+    ... on StixCyberObservable { observable_value x_opencti_score }
+    ... on StixFile { hashes { algorithm hash } }
+    ... on Indicator { x_opencti_score pattern }
+    ... on Note { content created_at }
+"""
 
 
 def _read_page(connection: dict | None) -> dict:
@@ -67,16 +80,20 @@ def register_draft_tools(mcp: MCPServer, factory) -> None:
         draft_id: str, search: str | None = None,
         limit: int = 25, cursor: str | None = None,
         draft_operation: Literal["create", "update", "update_linked", "delete", "delete_linked"] | None = None,
+        include_details: bool = True,
     ) -> dict:
-        """List STIX entities changed in a draft workspace."""
+        """List draft changes with observable values, scores, labels and note text."""
         def operation():
             validate_page(limit, cursor)
+            details = _DRAFT_DETAILS if include_details else ""
             result = factory.create().query(
                 f"""query DraftEntities($id: String!, $first: Int, $after: ID,
                         $search: String, $operation: DraftOperation) {{
                     draftWorkspaceEntities(draftId: $id, first: $first, after: $after,
                             search: $search, draftOperation: $operation) {{
-                        edges {{ node {{ id standard_id entity_type representative {{ main }} }} }} {_PAGE}
+                        edges {{ node {{
+                            id standard_id entity_type representative {{ main }} {details}
+                        }} }} {_PAGE}
                     }}
                 }}""",
                 {"id": text_arg(draft_id, "draft_id", 128), "first": limit, "after": cursor,
@@ -88,38 +105,94 @@ def register_draft_tools(mcp: MCPServer, factory) -> None:
         return execute(operation)
 
     @mcp.tool()
+    def get_draft_entity_counts(draft_id: str) -> dict:
+        """Count draft changes by concrete entity type across all pages."""
+        def operation():
+            counts = Counter()
+            cursor = None
+            seen = set()
+            for _ in range(50):
+                result = get_draft_entities(draft_id, limit=100, cursor=cursor, include_details=False)
+                if not result["success"]:
+                    raise ToolError(result["error"]["code"], result["error"]["message"])
+                counts.update(item["entity_type"] for item in result["data"]["items"])
+                page = result["pagination"]
+                if not page["has_next_page"]:
+                    return {"data": {"counts_by_type": dict(counts), "total_count": sum(counts.values())}}
+                cursor = page["next_cursor"]
+                if not cursor or cursor in seen:
+                    raise ToolError("INVALID_PAGINATION", "OpenCTI did not advance the draft cursor")
+                seen.add(cursor)
+            raise ToolError("DRAFT_TOO_LARGE", "Draft exceeds the 5000-entity scan limit")
+
+        return execute(operation)
+
+    @mcp.tool()
     def get_draft_enrichment_summary(
         draft_id: str, work_ids: list[str] | None = None,
         limit: int = 25, cursor: str | None = None,
     ) -> dict:
-        """Read draft changes and status of up to 25 work IDs returned by draft enrichment."""
+        """Read draft changes and check up to 100 enrichment work IDs independently."""
         def operation():
+            if len(work_ids or []) > 100:
+                raise ToolError("INVALID_ARGUMENT", "Expected at most 100 work IDs")
+            ids = dict.fromkeys(text_arg(work_id, "work_id", 512) for work_id in work_ids or [])
             draft = get_draft_workspaces(draft_id)
             if not draft["success"]:
                 raise ToolError(draft["error"]["code"], draft["error"]["message"])
             changes = get_draft_entities(draft_id, limit=limit, cursor=cursor)
             if not changes["success"]:
                 raise ToolError(changes["error"]["code"], changes["error"]["message"])
-            if len(work_ids or []) > 25:
-                raise ToolError("INVALID_ARGUMENT", "Expected at most 25 work IDs")
-            ids = list(dict.fromkeys(text_arg(work_id, "work_id", 512) for work_id in work_ids or []))
             jobs = []
             if ids:
-                fields = "id status processed_time completed_time errors { message }"
-                variables = {f"id{i}": work_id for i, work_id in enumerate(ids)}
-                declarations = ", ".join(f"${key}: ID!" for key in variables)
-                selections = " ".join(
-                    f"{key}: work(id: ${key}) {{ {fields} }}" for key in variables
-                )
-                result = factory.create().query(
-                    f"query DraftEnrichmentWorks({declarations}) {{ {selections} }}", variables,
-                )
-                jobs = [{"work_id": work_id, "work": result["data"].get(key)}
-                        for key, work_id in variables.items()]
+                client = factory.create()
+                for work_id in ids:
+                    result = execute(lambda: read_work(client, work_id))
+                    jobs.append({"work_id": work_id, "work": result["data"], "error": result["error"]})
             return {
                 "data": {"draft": draft["data"], "changes": changes["data"],
                          "submitted_works": jobs, "work_ids_verified_against_draft": False},
                 "pagination": changes["pagination"],
             }
+
+        return execute(operation)
+
+    @mcp.tool()
+    def verify_draft_publication(
+        draft_id: str, standard_ids: list[str], label: str | None = None,
+    ) -> dict:
+        """Check saved STIX core object IDs from a validated draft in main context."""
+        def operation():
+            if not 1 <= len(standard_ids) <= 100:
+                raise ToolError("INVALID_ARGUMENT", "Expected 1 to 100 STIX standard IDs")
+            ids = dict.fromkeys(text_arg(item, "standard_id", 200) for item in standard_ids)
+            expected_label = text_arg(label, "label", 256) if label is not None else None
+            draft = get_draft_workspaces(draft_id)
+            if not draft["success"]:
+                raise ToolError(draft["error"]["code"], draft["error"]["message"])
+            if draft["data"]["draft_status"] != "validated":
+                raise ToolError("DRAFT_NOT_VALIDATED", "The draft is not validated")
+            client = factory.create()
+            checks = []
+            for standard_id in ids:
+                result = execute(lambda: {"data": client.query(
+                    """query PublishedObject($id: String!) {
+                        stixCoreObject(id: $id) { id standard_id entity_type objectLabel { value } }
+                    }""", {"id": standard_id},
+                )["data"]["stixCoreObject"]})
+                entity = result["data"]
+                matched = entity is not None and entity["standard_id"] == standard_id
+                label_matched = None
+                if matched and expected_label is not None:
+                    label_matched = any(
+                        item["value"] == expected_label for item in entity.get("objectLabel") or []
+                    )
+                checks.append({"standard_id": standard_id, "entity": entity,
+                               "matched": matched, "label_matched": label_matched,
+                               "verified": matched and label_matched is not False,
+                               "error": result["error"]})
+            verified = sum(item["verified"] for item in checks)
+            return {"data": {"draft_id": draft["data"]["id"], "items": checks,
+                             "verified_count": verified, "all_verified": verified == len(checks)}}
 
         return execute(operation)

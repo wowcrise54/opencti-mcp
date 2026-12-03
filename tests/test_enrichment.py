@@ -9,6 +9,19 @@ DRAFT = '9bf06210-446c-4ef4-b727-25292da7a278'
 
 
 class EnrichmentTests(unittest.TestCase):
+    def test_locked_draft_is_reported_from_graphql_http_error(self):
+        response = SimpleNamespace(
+            json=lambda: {"errors": [{"extensions": {"code": "DRAFT_LOCKED"}}]},
+        )
+        factory = SimpleNamespace(settings=SimpleNamespace(
+            url="https://opencti.example", token="test-token", verify_tls=True, timeout=1,
+        ))
+        service = WriteService(factory, WritePolicy(False))
+        with patch("requests.post", return_value=response):
+            with self.assertRaises(ToolError) as error:
+                service._draft_graphql(DRAFT, "query { draftWorkspace { id } }", {})
+        self.assertEqual(error.exception.code, "DRAFT_LOCKED")
+
     def run_tool(self, *, enabled=False, **flags):
         service = WriteService(SimpleNamespace(settings=None), WritePolicy(enabled))
         return service.enrich_draft_observables(DRAFT, 'Hygiene', **flags)

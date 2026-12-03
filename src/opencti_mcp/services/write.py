@@ -119,8 +119,16 @@ class WriteService:
             timeout=settings.timeout,
             allow_redirects=False,
         )
+        try:
+            payload = response.json()
+        except ValueError:
+            response.raise_for_status()
+            raise ToolError("ENRICHMENT_API_ERROR", "OpenCTI returned an invalid draft response")
+        for error in payload.get("errors") or []:
+            extensions = error.get("extensions") or {}
+            if "DRAFT_LOCKED" in (error.get("name"), extensions.get("code")):
+                raise ToolError("DRAFT_LOCKED", "OpenCTI reports that the draft is locked")
         response.raise_for_status()
-        payload = response.json()
         if payload.get("errors") or not isinstance(payload.get("data"), dict):
             raise ToolError("ENRICHMENT_API_ERROR", "OpenCTI rejected the draft operation")
         return payload["data"]
@@ -209,6 +217,8 @@ class WriteService:
                     # A timed-out mutation may already be queued; never retry it blindly.
                     logger.warning("Draft enrichment submission unconfirmed: %s", type(error).__name__)
                     item["status"] = "unconfirmed"
+                    if isinstance(error, ToolError) and error.code == "DRAFT_LOCKED":
+                        item["error_code"] = error.code
         return {"draft_id": draft_id, "connector": connector, "dry_run": dry_run,
                 "counts": {state: sum(item["status"] == state for item in items)
                            for state in ("planned", "unsupported", "queued", "unconfirmed")}, "items": items}
