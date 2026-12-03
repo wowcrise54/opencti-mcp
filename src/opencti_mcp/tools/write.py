@@ -160,3 +160,94 @@ def register_write_tools(mcp: MCPServer, service: WriteService) -> None:
             dry_run=dry_run,
             confirm=confirm,
         )})
+
+    def patch_fields(entity_id: str, changes: dict, operation: str, dry_run: bool, confirm: bool) -> dict:
+        return execute(lambda: {"data": service.update_fields(entity_id, changes, operation, dry_run, confirm)})
+
+    @mcp.tool()
+    def update_entity(
+        entity_id: str, changes: dict[str, str | int], dry_run: bool = True, confirm: bool = False,
+    ) -> dict:
+        """Patch name, description or confidence of a STIX domain object."""
+        return patch_fields(entity_id, changes, "update_entity", dry_run, confirm)
+
+    @mcp.tool()
+    def update_indicator(
+        indicator_id: str, pattern: str | None = None, confidence: int | None = None,
+        score: int | None = None, valid_until: str | None = None,
+        dry_run: bool = True, confirm: bool = False,
+    ) -> dict:
+        """Patch the supplied indicator fields. valid_until is an ISO 8601 timestamp with timezone."""
+        changes = {"pattern": pattern, "confidence": confidence, "x_opencti_score": score,
+                   "valid_until": valid_until}
+        return patch_fields(indicator_id, {key: value for key, value in changes.items() if value is not None},
+                            "update_indicator", dry_run, confirm)
+
+    @mcp.tool()
+    def update_observable(
+        observable_id: str, changes: dict[str, str | int], dry_run: bool = True, confirm: bool = False,
+    ) -> dict:
+        """Patch observable description/score, supported IP/domain/hostname/URL values, or file name/size."""
+        return patch_fields(observable_id, changes, "update_observable", dry_run, confirm)
+
+    @mcp.tool()
+    def update_relationship(
+        relationship_id: str, changes: dict[str, str | int], dry_run: bool = True, confirm: bool = False,
+    ) -> dict:
+        """Patch description, confidence, start_time or stop_time of a STIX core relationship."""
+        return patch_fields(relationship_id, changes, "update_relationship", dry_run, confirm)
+
+    @mcp.tool()
+    def delete_relationship(relationship_id: str, dry_run: bool = True, confirm: bool = False) -> dict:
+        """Delete one STIX core relationship by ID. Defaults to preview."""
+        return execute(lambda: {"data": service.delete_relationship(relationship_id, dry_run, confirm)})
+
+    @mcp.tool()
+    def remove_label(
+        entity_id: str, label_name: str, dry_run: bool = True, confirm: bool = False,
+    ) -> dict:
+        """Detach a label by exact name from one object or core relationship."""
+        return execute(lambda: {"data": service.remove_label(entity_id, label_name, dry_run, confirm)})
+
+    @mcp.tool()
+    def bulk_remove_labels(
+        entity_ids: list[str], label_names: list[str], dry_run: bool = True, confirm: bool = False,
+    ) -> dict:
+        """Detach each named label from each supplied ID and report each pair separately."""
+        return execute(lambda: {"data": service.bulk_remove_labels(entity_ids, label_names, dry_run, confirm)})
+
+    @mcp.tool()
+    def set_entity_score(
+        entity_id: str, score: int, dry_run: bool = True, confirm: bool = False,
+    ) -> dict:
+        """Set x_opencti_score (0–100) on an object that supports it."""
+        return patch_fields(entity_id, {"x_opencti_score": score}, "set_entity_score", dry_run, confirm)
+
+    @mcp.tool()
+    def set_entity_confidence(
+        entity_id: str, confidence: int, dry_run: bool = True, confirm: bool = False,
+    ) -> dict:
+        """Set confidence (0–100) on a STIX domain object or core relationship."""
+        return patch_fields(entity_id, {"confidence": confidence}, "set_entity_confidence", dry_run, confirm)
+
+    @mcp.tool()
+    def revoke_indicator(indicator_id: str, dry_run: bool = True, confirm: bool = False) -> dict:
+        """Set revoked=true on an indicator."""
+        return patch_fields(indicator_id, {"revoked": True}, "revoke_indicator", dry_run, confirm)
+
+    @mcp.tool()
+    def find_duplicate_entities(entity_id: str, limit: int = 20, cursor: str | None = None) -> dict:
+        """Find potential duplicates of the same type by name or observable value."""
+        return execute(lambda: service.find_duplicate_entities(entity_id, limit, cursor))
+
+    @mcp.tool()
+    def merge_entities(
+        target_id: str, source_ids: list[str], dry_run: bool = True, confirm: bool = False,
+    ) -> dict:
+        """Merge explicit same-type source objects into the retained target. Defaults to preview."""
+        return execute(lambda: {"data": service.merge_entities(target_id, source_ids, dry_run, confirm)})
+
+    @mcp.tool()
+    def get_entity_history(entity_id: str, limit: int = 20, cursor: str | None = None) -> dict:
+        """List available OpenCTI history events for the object, newest first."""
+        return execute(lambda: service.get_entity_history(entity_id, limit, cursor))

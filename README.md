@@ -19,6 +19,25 @@
 
 Выгрузка возвращает одну страницу. Фильтры действительности, оценки и типа применяются к полученной странице, поэтому даже при пустом списке может быть доступен следующий курсор. Экспорт STIX содержит индикаторы без связанных объектов. Пакетный поиск использует существующий поиск наблюдаемых объектов.
 
+## Жизненный цикл STIX
+
+| Инструмент | Параметры и результат |
+| --- | --- |
+| `update_entity` | `entity_id`, `changes` с полями `name`, `description`, `confidence` для STIX domain object. Наличие поля зависит от типа объекта. |
+| `update_indicator` | `indicator_id` и любое сочетание `pattern`, `confidence`, `score`, `valid_until`. |
+| `update_observable` | `observable_id`, `changes` с полями `x_opencti_description`, `x_opencti_score`, `value` для поддерживаемых IP, доменов, имён хостов и URL, либо `name` и `size` для `StixFile`. |
+| `update_relationship` | `relationship_id`, `changes` с полями `description`, `confidence`, `start_time`, `stop_time` для STIX core relationship. |
+| `delete_relationship` | Удаляет одну STIX core relationship по `relationship_id`. |
+| `remove_label` | Снимает метку по точному `label_name` с объекта `entity_id`. Запись метки сохраняется. |
+| `bulk_remove_labels` | Снимает каждую метку из `label_names` с каждого объекта из `entity_ids`. Возвращает статус каждой пары и `complete`. Лимит записи применяется к числу пар. |
+| `set_entity_score`, `set_entity_confidence` | Принимают `entity_id` и соответственно `score` или `confidence` от 0 до 100 для типов с таким атрибутом. |
+| `revoke_indicator` | Устанавливает `revoked=true` на `indicator_id`. |
+| `find_duplicate_entities` | Ищет кандидатов того же типа по имени или значению объекта `entity_id`. Поддерживает `limit` и `cursor`. |
+| `merge_entities` | Объединяет явные `source_ids` в сохраняемый `target_id`. Все объекты должны иметь один тип. |
+| `get_entity_history` | Читает доступные события изменения объекта `entity_id` от новых к старым. Поддерживает `limit` и `cursor`. Объём истории зависит от журнала и прав токена. |
+
+Предпросмотр операций записи показывает параметры запроса. При исполнении MCP проверяет тип объекта и запрашивает изменение в OpenCTI. Даты передаются в ISO 8601 с часовым поясом. При статусе `unconfirmed` в пакетном снятии меток проверьте состояние объекта перед повтором.
+
 ## Развёртывание рядом с OpenCTI
 
 Compose подключает MCP-контейнер к существующей сети OpenCTI на удалённом хосте. В `.env` на этом хосте задайте `OPENCTI_DOCKER_NETWORK` с именем сети, `OPENCTI_URL` с адресом по Docker DNS и `OPENCTI_API_TOKEN` с токеном отдельной учётной записи OpenCTI для чтения. Если внутренний адрес использует HTTP, задайте `OPENCTI_ALLOW_HTTP=true`.

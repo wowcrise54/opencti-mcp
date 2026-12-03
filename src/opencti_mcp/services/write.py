@@ -10,7 +10,7 @@ from urllib.parse import urlsplit
 
 from stix2patterns.validator import run_validator
 
-from opencti_mcp.core.common import ToolError, eq, filter_group
+from opencti_mcp.core.common import ToolError, eq, filter_group, summary, unpack_page, validate_page
 from opencti_mcp.infrastructure.client import OpenCTIClientFactory
 from opencti_mcp.services.intelligence import IntelligenceService
 
@@ -24,6 +24,23 @@ OBSERVABLE_KEYS = {
     "Hostname": "Hostname.value",
     "StixFile": None,
 }
+
+LIFECYCLE_HANDLERS = {
+    "domain": ("stix_domain_object", "stixDomainObjectEdit"),
+    "observable": ("stix_cyber_observable", "stixCyberObservableEdit"),
+    "relationship": ("stix_core_relationship", "stixCoreRelationshipEdit"),
+}
+
+LIFECYCLE_UPDATES = {
+    "update_entity": ({"name", "description", "confidence"}, {"domain"}),
+    "update_indicator": ({"pattern", "confidence", "x_opencti_score", "valid_until"}, {"domain"}),
+    "update_observable": ({"value", "name", "size", "x_opencti_description", "x_opencti_score"}, {"observable"}),
+    "update_relationship": ({"description", "confidence", "start_time", "stop_time"}, {"relationship"}),
+    "set_entity_score": ({"x_opencti_score"}, {"domain", "observable"}),
+    "set_entity_confidence": ({"confidence"}, {"domain", "relationship"}),
+    "revoke_indicator": ({"revoked"}, {"domain"}),
+}
+
 
 ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{2,127}$")
 
@@ -859,3 +876,214 @@ class WriteService:
                 logger.error("Bulk label failed for entity_id=%s", entity_id)
                 results.append({"id": entity_id, "status": "failed"})
         return {"items": results, "complete": all(item["status"] != "failed" for item in results)}
+
+    def update_fields(
+        self, entity_id: str, changes: dict, operation: str, dry_run: bool, confirm: bool,
+    ) -> dict:
+        entity_id = self._validate_id(entity_id)
+        allowed, kinds = LIFECYCLE_UPDATES[operation]
+        if not changes or changes.keys() - allowed:
+            raise ToolError("INVALID_FIELDS", f"Allowed fields: {', '.join(sorted(allowed))}")
+        self._authorize(dry_run, confirm)
+
+        normalized = {}
+        for key, value in changes.items():
+            if key in {"confidence", "x_opencti_score"}:
+                value = self._validate_score(value)
+            elif key in {"valid_until", "start_time", "stop_time"}:
+                if not isinstance(value, str):
+                    raise ToolError("INVALID_DATE", "Expected an ISO 8601 date-time")
+                value = self._parse_datetime(value).isoformat()
+            elif key == "revoked":
+                if value is not True:
+                    raise ToolError("INVALID_VALUE", "revoked must be true")
+            elif key == "size":
+                if type(value) is not int or value < 0:
+                    raise ToolError("INVALID_VALUE", "size must be a non-negative integer")
+            elif key in {"description", "x_opencti_description"} and value == "":
+                pass
+            else:
+                value = self._validate_text(value, {"description": 16000, "x_opencti_description": 16000, "pattern": 8192,
+                                                     "value": 2048}.get(key, 255))
+            normalized[key] = value
+
+        if {"start_time", "stop_time"} <= normalized.keys():
+            if self._parse_datetime(normalized["stop_time"]) < self._parse_datetime(normalized["start_time"]):
+                raise ToolError("INVALID_DATE", "stop_time must not precede start_time")
+
+        if dry_run:
+            return {"status": "dry_run", "operation": operation, "id": entity_id, "changes": normalized}
+
+        api = self.factory.create()
+        target, kind = self._read_target(api, entity_id)
+        if kind not in kinds or (
+            operation in {"update_indicator", "revoke_indicator"} and target["entity_type"] != "Indicator"
+        ):
+            raise ToolError("UNSUPPORTED_TYPE", "Target type does not support this operation")
+
+        if kind == "observable":
+            observable_type = target["entity_type"]
+            if "value" in normalized and not OBSERVABLE_KEYS.get(observable_type):
+                raise ToolError("UNSUPPORTED_TYPE", "This observable type does not support value updates")
+            if "value" in normalized:
+                normalized["value"] = self._validate_observable(observable_type, normalized["value"])
+            if normalized.keys() & {"name", "size"} and observable_type != "StixFile":
+                raise ToolError("INVALID_FIELDS", "name and size are only supported on StixFile observables")
+
+        if operation == "update_indicator" and normalized.keys() & {"pattern", "valid_until"}:
+            indicator = api.indicator.read(id=target["id"], customAttributes="id pattern_type valid_from")
+            if not indicator:
+                raise ToolError("ENTITY_NOT_FOUND", "Indicator is missing or inaccessible")
+            if "pattern" in normalized and (indicator.get("pattern_type") or "").lower() == "stix":
+                if run_validator(normalized["pattern"], stix_version="2.1"):
+                    raise ToolError("INVALID_STIX_PATTERN", "Invalid STIX 2.1 indicator pattern")
+            if "valid_until" in normalized and indicator.get("valid_from"):
+                if self._parse_datetime(normalized["valid_until"]) <= self._parse_datetime(indicator["valid_from"]):
+                    raise ToolError("INVALID_DATE", "valid_until must be later than valid_from")
+
+        edit_input = [
+            {"key": key, "value": [str(value).lower() if isinstance(value, bool) else str(value)]}
+            for key, value in normalized.items()
+        ]
+        handler = getattr(api, LIFECYCLE_HANDLERS[kind][0])
+        result = self._result(handler.update_field(id=target["id"], input=edit_input), operation)
+        result["status"] = "updated"
+        return result
+
+    def delete_relationship(self, relationship_id: str, dry_run: bool, confirm: bool) -> dict:
+        relationship_id = self._validate_id(relationship_id)
+        self._authorize(dry_run, confirm)
+        if dry_run:
+            return {"status": "dry_run", "relationship_id": relationship_id}
+        data = self.factory.create().query(
+            "mutation ($id: ID!) { stixCoreRelationshipEdit(id: $id) { delete } }",
+            {"id": relationship_id},
+        )["data"]
+        deleted = (data.get("stixCoreRelationshipEdit") or {}).get("delete")
+        if not deleted:
+            raise ToolError("UNCONFIRMED", "OpenCTI did not confirm relationship deletion")
+        return {"status": "deleted", "relationship_id": deleted}
+
+    def _remove_label(self, api, entity_id: str, label_id: str) -> dict:
+        target, kind = self._read_target(api, entity_id)
+        if label_id not in {label["id"] for label in target.get("objectLabel") or []}:
+            return {"id": target["id"], "status": "already_absent"}
+        edit = LIFECYCLE_HANDLERS[kind][1]
+        data = api.query(
+            f"""mutation ($id: ID!, $label: StixRef!) {{
+                {edit}(id: $id) {{
+                    relationDelete(toId: $label, relationship_type: "object-label") {{ id }}
+                }}
+            }}""",
+            {"id": target["id"], "label": label_id},
+        )["data"]
+        removed = (data.get(edit) or {}).get("relationDelete") or {}
+        if removed.get("id") != target["id"]:
+            raise ToolError("UNCONFIRMED", "OpenCTI did not confirm label removal")
+        return {"id": target["id"], "status": "removed"}
+
+    def remove_label(self, entity_id: str, label_name: str, dry_run: bool, confirm: bool) -> dict:
+        entity_id = self._validate_id(entity_id)
+        label_name = self._validate_text(label_name, 80)
+        self._authorize(dry_run, confirm)
+        if dry_run:
+            return {"status": "dry_run", "entity_id": entity_id, "label_name": label_name}
+        api = self.factory.create()
+        label = self._get_label(api, label_name, False)
+        return self._remove_label(api, entity_id, label["id"])
+
+    def bulk_remove_labels(
+        self, entity_ids: list[str], label_names: list[str], dry_run: bool, confirm: bool,
+    ) -> dict:
+        if not 1 <= len(entity_ids) * len(label_names) <= self.policy.max_bulk:
+            raise ToolError("BATCH_LIMIT", "Invalid number of entity-label pairs")
+        ids = list(dict.fromkeys(self._validate_id(value) for value in entity_ids))
+        names = list(dict.fromkeys(self._validate_text(value, 80) for value in label_names))
+        self._authorize(dry_run, confirm)
+        if dry_run:
+            return {"status": "dry_run", "entity_ids": ids, "label_names": names}
+
+        api = self.factory.create()
+        labels = {name: self._get_label(api, name, False)["id"] for name in names}
+        items = []
+        for entity_id in ids:
+            for name, label_id in labels.items():
+                try:
+                    item = self._remove_label(api, entity_id, label_id)
+                except ToolError as error:
+                    item = {"id": entity_id, "status": "unconfirmed", "error_code": error.code}
+                except Exception as error:
+                    logger.warning("Label removal unconfirmed: %s", type(error).__name__)
+                    item = {"id": entity_id, "status": "unconfirmed"}
+                items.append({**item, "label_name": name})
+        return {"items": items, "complete": all(item["status"] != "unconfirmed" for item in items)}
+
+    def find_duplicate_entities(
+        self, entity_id: str, limit: int, cursor: str | None,
+    ) -> dict:
+        entity_id = self._validate_id(entity_id)
+        validate_page(limit, cursor)
+        api = self.factory.create()
+        source = api.stix_core_object.read(id=entity_id)
+        if not source:
+            raise ToolError("ENTITY_NOT_FOUND", "Entity is missing or inaccessible")
+        query = source.get("observable_value") or source.get("name") or source.get("value")
+        if not query:
+            raise ToolError("UNSUPPORTED_TYPE", "Entity has no searchable name or observable value")
+        raw = api.stix_core_object.list(
+            types=[source["entity_type"]], search=query, first=limit, after=cursor, withPagination=True,
+        )
+        items, page = unpack_page(raw)
+        return {"data": {"entity_id": source["id"], "items": [
+            summary(item) for item in items if item["id"] != source["id"]
+        ]}, "pagination": page}
+
+    def merge_entities(
+        self, target_id: str, source_ids: list[str], dry_run: bool, confirm: bool,
+    ) -> dict:
+        target_id = self._validate_id(target_id)
+        if not 1 <= len(source_ids) <= self.policy.max_bulk:
+            raise ToolError("BATCH_LIMIT", "Invalid number of merge sources")
+        ids = list(dict.fromkeys(self._validate_id(value) for value in source_ids))
+        if target_id in ids:
+            raise ToolError("INVALID_ARGUMENT", "Merge target must differ from sources")
+        self._authorize(dry_run, confirm)
+        if dry_run:
+            return {"status": "dry_run", "target_id": target_id, "source_ids": ids}
+
+        api = self.factory.create()
+        target, kind = self._read_target(api, target_id)
+        if kind == "relationship":
+            raise ToolError("UNSUPPORTED_TYPE", "Merge requires STIX core objects")
+        canonical = []
+        for source_id in ids:
+            source, source_kind = self._read_target(api, source_id)
+            if source_kind != kind or source["entity_type"] != target["entity_type"]:
+                raise ToolError("UNSUPPORTED_TYPE", "Merge target and sources must have the same type")
+            if source["id"] == target["id"]:
+                raise ToolError("INVALID_ARGUMENT", "Merge source resolves to the target")
+            canonical.append(source["id"])
+
+        result = self._result(
+            api.stix.merge(id=target["id"], object_ids=list(dict.fromkeys(canonical))), "merge_entities",
+        )
+        if result["id"] != target["id"]:
+            raise ToolError("UNCONFIRMED", "OpenCTI returned a different merge target")
+        return {**result, "status": "merged"}
+
+    def get_entity_history(self, entity_id: str, limit: int, cursor: str | None) -> dict:
+        entity_id = self._validate_id(entity_id)
+        validate_page(limit, cursor)
+        api = self.factory.create()
+        target, _ = self._read_target(api, entity_id)
+        raw = api.log.list(
+            filters=filter_group(
+                eq("context_data.id", [target["id"]]),
+                eq("event_type", ["mutation", "create", "update", "delete", "merge"]),
+            ),
+            first=limit, after=cursor, orderMode="desc", withPagination=True,
+            customAttributes="""id event_type event_scope timestamp user { id name }
+                context_data { message commit changes { field previous new added removed } }""",
+        )
+        items, page = unpack_page(raw)
+        return {"data": {"entity_id": target["id"], "items": items}, "pagination": page}
