@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
-from collections import Counter, deque
+import json
+import xml.etree.ElementTree as ET
+from collections import Counter, defaultdict, deque
 from typing import Any, Literal
+from uuid import uuid4
 
-from opencti_mcp.core.common import ToolError, unpack_page, validate_page
+from opencti_mcp.core.common import ToolError, text_arg, unpack_page, validate_page
+from opencti_mcp.services.intelligence import parse_date
 
 Direction = Literal["both", "incoming", "outgoing"]
 
@@ -151,6 +155,7 @@ class GraphService:
         relationship_types: list[str] | None = None,
         limit: int = 25,
         cursor: str | None = None,
+        timeline: bool = False,
     ) -> dict[str, Any]:
         if (
             not isinstance(entity_id, str)
@@ -195,10 +200,11 @@ class GraphService:
             "after": cursor,
         }
 
-        response = client.query(
-            _RELATIONSHIPS_QUERY,
-            variables,
-        )
+        query = _RELATIONSHIPS_QUERY
+        if timeline:
+            query = query.replace("first: $first", "first: $first orderBy: created_at orderMode: desc")
+            query = query.replace("        created_at", "        created_at\n        start_time\n        stop_time")
+        response = client.query(query, variables)
 
         connection = (
             (response.get("data") or {})
@@ -225,6 +231,8 @@ class GraphService:
             )
 
             if item is not None:
+                if timeline:
+                    item.update({field: edge["node"].get(field) for field in ("start_time", "stop_time")})
                 items.append(item)
 
         info = connection.get("pageInfo") or {}
@@ -556,3 +564,275 @@ class GraphService:
                 },
             }
         }
+
+    def _resolve_id(self, entity_id: str) -> str:
+        return self._intelligence.get_entity(entity_id)["data"]["id"]
+
+    def find_relationship_path(
+        self, source_id, target_id, direction="both", relationship_types=None,
+        max_depth=3, max_nodes=100, max_edges=200, max_requests=30,
+    ) -> dict:
+        source, target = self._resolve_id(source_id), self._resolve_id(target_id)
+        graph = self.traverse_threat_graph(
+            source, direction, relationship_types, max_depth, max_nodes, max_edges, max_requests,
+        )["data"]
+        adjacency = defaultdict(list)
+        for edge in graph["edges"]:
+            start, end = edge["source_id"], edge["target_id"]
+            if direction != "incoming":
+                adjacency[start].append((end, edge))
+            if direction != "outgoing":
+                adjacency[end].append((start, edge))
+        queue = deque([(source, [source], [])])
+        visited = {source}
+        path, relationships = [], []
+        while queue:
+            node, nodes, edges = queue.popleft()
+            if node == target:
+                path, relationships = nodes, edges
+                break
+            if len(edges) < max_depth:
+                for neighbor, edge in adjacency[node]:
+                    if neighbor not in visited:
+                        visited.add(neighbor)
+                        queue.append((neighbor, [*nodes, neighbor], [*edges, edge]))
+        return {"data": {
+            "source_id": source, "target_id": target, "found": bool(path),
+            "node_ids": path, "relationships": relationships,
+            "max_depth": max_depth, "truncated": graph["truncated"],
+            "truncation_reason": graph["truncation_reason"],
+        }}
+
+    def find_common_neighbors(
+        self, entity_ids, direction="both", relationship_types=None, limit=50,
+        *, neighbor_types=None,
+    ) -> dict:
+        if not 2 <= len(entity_ids) <= 10:
+            raise ToolError("INVALID_ARGUMENT", "Expected 2..10 entity IDs")
+        roots = list(dict.fromkeys(self._resolve_id(value) for value in entity_ids))
+        if len(roots) != len(entity_ids):
+            raise ToolError("INVALID_ARGUMENT", "Expected at least two distinct entities")
+        client = self._factory.create()
+        neighbors = {}
+        truncated = False
+        for root in roots:
+            page = self._page(client, root, direction=direction,
+                              relationship_types=relationship_types, limit=limit)
+            truncated |= page["pagination"]["has_next_page"]
+            for edge in page["items"]:
+                if root not in (edge["source_id"], edge["target_id"]):
+                    continue
+                side = "target" if edge["source_id"] == root else "source"
+                entity_id, kind = edge[f"{side}_id"], edge[f"{side}_type"]
+                if entity_id in roots or (neighbor_types and kind not in neighbor_types):
+                    continue
+                item = neighbors.setdefault(entity_id, {
+                    "id": entity_id, "entity_type": kind, "relationships_by_entity": {},
+                })
+                item["relationships_by_entity"].setdefault(root, []).append(edge)
+        shared = [item for item in neighbors.values()
+                  if len(item["relationships_by_entity"]) == len(roots)]
+        return {"data": {"entity_ids": roots, "items": shared, "truncated": truncated}}
+
+    def find_shared_infrastructure(self, entity_ids, limit=50) -> dict:
+        return self.find_common_neighbors(entity_ids, limit=limit, neighbor_types={
+            "Infrastructure", "IPv4-Addr", "IPv6-Addr", "Domain-Name",
+            "Hostname", "Url", "Autonomous-System", "X509-Certificate",
+        })
+
+    def correlate_iocs(self, iocs) -> dict:
+        if not 2 <= len(iocs) <= 5:
+            raise ToolError("INVALID_ARGUMENT", "Expected 2..5 IoCs")
+        matches, links = [], {}
+        seen = set()
+        for ioc in iocs:
+            value = text_arg(ioc["value"], "value")
+            kind = ioc["observable_type"]
+            key = (kind, value.lower() if kind in {"Domain-Name", "StixFile"} else value)
+            if key in seen:
+                raise ToolError("INVALID_ARGUMENT", "Expected distinct IoCs")
+            seen.add(key)
+            evidence = self._intelligence.get_ioc_evidence(value, kind)["data"]
+            index = len(matches)
+            matches.append(evidence)
+            for category in ("items", "indicators", "reports"):
+                for item in evidence[category]:
+                    link = links.setdefault((category, item["id"]), {
+                        "kind": {"items": "observable", "indicators": "indicator",
+                                 "reports": "report"}[category],
+                        "object": item, "ioc_indexes": set(),
+                    })
+                    link["ioc_indexes"].add(index)
+        shared = [{**item, "ioc_indexes": sorted(item["ioc_indexes"])}
+                  for item in links.values() if len(item["ioc_indexes"]) >= 2]
+        return {"data": {"iocs": matches, "shared": shared,
+                         "truncated": any(item["truncated"] for item in matches)}}
+
+    def get_entity_timeline(self, entity_id, limit=25) -> dict:
+        entity = self._intelligence.get_entity(entity_id, extra_fields=(
+            "first_seen", "last_seen", "created", "modified", "published", "valid_from",
+        ))["data"]
+        entity_id = entity["id"]
+        page = self._page(self._factory.create(), entity_id, limit=limit, timeline=True)
+        sightings = self._intelligence.get_entity_sightings(entity_id, None, None, limit, None)
+        events = []
+        for kind, items, fields in (
+            ("entity", [entity], ("first_seen", "last_seen", "published", "valid_from",
+                                  "valid_until", "created", "modified", "created_at", "updated_at")),
+            ("relationship", page["items"], ("start_time", "stop_time", "created_at")),
+            ("sighting", sightings["data"]["items"], ("first_seen", "last_seen")),
+        ):
+            for item in items:
+                for field in fields:
+                    if item.get(field):
+                        date = parse_date(item[field])
+                        if date and item[field][:10] not in {"1970-01-01", "9999-12-31"}:
+                            events.append({"kind": kind, "field": field, "date": date.isoformat(),
+                                           "object": item})
+        events.sort(key=lambda event: event["date"], reverse=True)
+        return {"data": {
+            "entity_id": entity_id, "events": events,
+            "truncated": page["pagination"]["has_next_page"]
+            or sightings["pagination"]["has_next_page"],
+        }}
+
+    def _relationship_detail(self, relationship_id, fields, limit=25):
+        relationship_id = text_arg(relationship_id, "relationship_id", 200)
+        params = {"id": relationship_id}
+        limit_arg = ""
+        if "$limit" in fields:
+            limit_arg = ", $limit: Int!"
+            params["limit"] = limit
+        result = self._factory.create().query(
+            f"""query RelationshipDetail($id: ID!{limit_arg}) {{
+                stixCoreRelationship(id: $id) {{
+                    id entity_type relationship_type is_inferred fromId toId
+                    {fields}
+                }}
+            }}""",
+            params,
+        )
+        item = _graphql_data(result)["stixCoreRelationship"]
+        if item is None:
+            raise ToolError("NOT_FOUND", "Relationship not found or inaccessible")
+        return {"data": item}
+
+    def get_relationship_evidence(self, relationship_id, limit=25) -> dict:
+        _validate_limit(limit)
+        return self._relationship_detail(relationship_id, """
+            confidence description created start_time stop_time
+            createdBy { id name }
+            objectMarking { id definition }
+            externalReferences(first: $limit) {
+                edges { node { id source_name url external_id description } }
+                pageInfo { hasNextPage }
+            }
+            containers(first: $limit) {
+                edges { node { id entity_type representative { main } } }
+                pageInfo { hasNextPage }
+            }
+        """, limit)
+
+    def explain_inferred_relationship(self, relationship_id) -> dict:
+        return self._relationship_detail(relationship_id, """
+            x_opencti_inferences {
+                rule { id name description activated }
+                attributes { field value }
+                explanation {
+                    ... on BasicObject { id entity_type }
+                    ... on BasicRelationship { id entity_type }
+                    ... on StixCoreRelationship { relationship_type fromId toId }
+                }
+            }
+        """)
+
+    def get_container_correlations(self, container_id, limit=25, cursor=None) -> dict:
+        validate_page(limit, cursor)
+        result = self._factory.create().query("""
+            query ContainerCorrelations($id: String!, $first: Int!, $after: ID) {
+                container(id: $id) {
+                    id
+                    relatedContainers(first: $first, after: $after,
+                        types: ["Report", "Case-Incident", "Case-Rfi", "Case-Rft"],
+                        viaTypes: ["Indicator", "Stix-Cyber-Observable"]) {
+                        edges { node { id entity_type representative { main } } }
+                        pageInfo { hasNextPage endCursor }
+                    }
+                }
+            }
+        """, {"id": text_arg(container_id, "container_id", 200), "first": limit, "after": cursor})
+        container = _graphql_data(result)["container"]
+        if container is None:
+            raise ToolError("NOT_FOUND", "Container not found or inaccessible")
+        connection = container["relatedContainers"]
+        page = connection["pageInfo"]
+        return {
+            "data": {"container_id": container["id"],
+                     "items": [edge["node"] for edge in connection["edges"]
+                               if edge["node"]["id"] != container["id"]]},
+            "pagination": {"has_next_page": page["hasNextPage"],
+                           "next_cursor": page["endCursor"] if page["hasNextPage"] else None},
+        }
+
+    def export_threat_graph(self, entity_id, format="json", max_depth=2,
+                            max_nodes=50, max_edges=100, max_requests=20) -> dict:
+        root = self._resolve_id(entity_id)
+        graph = self.traverse_threat_graph(root, max_depth=max_depth, max_nodes=max_nodes,
+                                           max_edges=max_edges, max_requests=max_requests)["data"]
+        if format == "json":
+            content = graph
+        elif format == "graphml":
+            content = _graphml(graph)
+        elif format == "stix":
+            content = self._export_stix(graph)
+        else:
+            raise ToolError("INVALID_ARGUMENT", "Expected json, graphml or stix")
+        return {"data": {"format": format, "content": content,
+                         "truncated": graph["truncated"],
+                         "truncation_reason": graph["truncation_reason"]}}
+
+    def _export_stix(self, graph):
+        client = self._factory.create()
+        ids = list(dict.fromkeys(item["id"] for item in graph["nodes"] + graph["edges"]))
+        objects = {}
+        for start in range(0, len(ids), 10):
+            variables = {f"id{i}": value for i, value in enumerate(ids[start:start + 10])}
+            args = ", ".join(f"${key}: String!" for key in variables)
+            fields = "\n".join(f"""{key}: stixCoreObjectOrStixCoreRelationship(id: ${key}) {{
+                ... on StixCoreObject {{ toStix(version: stix_2_1) }}
+                ... on StixCoreRelationship {{ toStix(version: stix_2_1) }}
+            }}""" for key in variables)
+            result = _graphql_data(client.query(f"query GraphExport({args}) {{ {fields} }}", variables))
+            for key in variables:
+                raw = (result.get(key) or {}).get("toStix")
+                if not raw:
+                    raise ToolError("EXPORT_UNAVAILABLE", "OpenCTI did not return STIX for a graph object")
+                try:
+                    item = json.loads(raw)
+                    objects[item["id"]] = item
+                except (ValueError, KeyError, TypeError) as error:
+                    raise ToolError("UPSTREAM_BAD_RESPONSE", "Invalid STIX from OpenCTI") from error
+        return {"type": "bundle", "id": f"bundle--{uuid4()}", "objects": list(objects.values())}
+
+
+def _graphql_data(response):
+    if response.get("errors") or not isinstance(response.get("data"), dict):
+        raise ToolError("UPSTREAM_BAD_RESPONSE", "OpenCTI did not return the requested graph data")
+    return response["data"]
+
+
+def _graphml(graph):
+    doc = ET.Element("graphml", xmlns="http://graphml.graphdrawing.org/xmlns")
+    ET.SubElement(doc, "key", {"id": "metadata", "for": "all",
+                              "attr.name": "metadata", "attr.type": "string"})
+    output = ET.SubElement(doc, "graph", edgedefault="directed")
+    node_ids = {}
+    for index, node in enumerate(graph["nodes"]):
+        node_ids[node["id"]] = f"n{index}"
+        element = ET.SubElement(output, "node", id=f"n{index}")
+        ET.SubElement(element, "data", key="metadata").text = json.dumps(node)
+    for index, edge in enumerate(graph["edges"]):
+        element = ET.SubElement(output, "edge", id=f"e{index}",
+                                source=node_ids[edge["source_id"]], target=node_ids[edge["target_id"]])
+        ET.SubElement(element, "data", key="metadata").text = json.dumps(edge)
+    return ET.tostring(doc, encoding="unicode")
