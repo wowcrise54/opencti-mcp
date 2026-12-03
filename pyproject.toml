@@ -11,6 +11,7 @@ dependencies = [
     "pycti==7.260902.0",
     "pydantic>=2.7,<3.0",
     "python-dotenv>=1.0,<2.0",
+    "requests>=2.32,<3.0",
 ]
 
 [project.optional-dependencies]

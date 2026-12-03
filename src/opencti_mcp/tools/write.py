@@ -28,6 +28,21 @@ def register_write_tools(mcp: MCPServer, service: WriteService) -> None:
     mcp.tool(name="delete_entitites")(delete_entities)
 
     @mcp.tool()
+    def enrich_draft_observables(
+        draft_id: str,
+        connector: str,
+        dry_run: bool = True,
+        confirm: bool = False,
+        ip_only: bool = False,
+        domain_only: bool = False,
+    ) -> dict:
+        """Preview or queue domain/IP enrichment in an open draft using one approved connector (exact name or ID). Never publishes the draft. Execution requires enabled writes, dry_run=false and confirm=true; a connector may send values to its provider. Pass ip_only or domain_only (mutually exclusive) to restrict enrichment to those observable types server-side."""
+        return execute(lambda: {"data": service.enrich_draft_observables(
+            draft_id=draft_id, connector=connector, dry_run=dry_run, confirm=confirm,
+            ip_only=ip_only, domain_only=domain_only,
+        )})
+
+    @mcp.tool()
     def create_indicator(
         name: str,
         pattern: str,

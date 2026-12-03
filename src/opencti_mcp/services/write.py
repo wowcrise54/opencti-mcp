@@ -106,6 +106,112 @@ class WriteService:
                 items.append({"id": entity_id, "status": "unconfirmed"})
         return {"items": items, "complete": all(item["status"] == "deleted" for item in items)}
 
+    def _draft_graphql(self, draft_id: str, query: str, variables: dict) -> dict:
+        import requests
+
+        settings = self.factory.settings
+        response = requests.post(
+            f"{settings.url}/graphql",
+            headers={"Authorization": f"Bearer {settings.token}", "opencti-draft-id": draft_id},
+            json={"query": query, "variables": variables},
+            verify=settings.verify_tls,
+            timeout=settings.timeout,
+            allow_redirects=False,
+        )
+        response.raise_for_status()
+        payload = response.json()
+        if payload.get("errors") or not isinstance(payload.get("data"), dict):
+            raise ToolError("ENRICHMENT_API_ERROR", "OpenCTI rejected the draft operation")
+        return payload["data"]
+
+    def enrich_draft_observables(
+        self, draft_id: str, connector: str, dry_run: bool = True, confirm: bool = False,
+        ip_only: bool = False, domain_only: bool = False,
+    ) -> dict:
+        self._authorize(dry_run, confirm)
+        if ip_only and domain_only:
+            raise ToolError("INVALID_ARGUMENTS", "ip_only and domain_only are mutually exclusive")
+        if domain_only:
+            allowed = {"Domain-Name"}
+        elif ip_only:
+            allowed = {"IPv4-Addr", "IPv6-Addr"}
+        else:
+            allowed = {"Domain-Name", "IPv4-Addr", "IPv6-Addr"}
+        draft_id = self._validate_id(draft_id)
+        connector = self._validate_text(connector)
+        selected = {}
+        cursor = None
+        seen_cursors = set()
+        for _ in range(50):
+            data = self._draft_graphql(draft_id, """
+                query ($draft: String!, $after: ID) {
+                  draftWorkspace(id: $draft) { id draft_status }
+                  draftWorkspaceEntities(draftId: $draft, first: 100, after: $after) {
+                    pageInfo { hasNextPage endCursor }
+                    edges { node { id entity_type draftVersion { draft_operation }
+                      ... on StixCyberObservable { observable_value }
+                    } }
+                  }
+                }
+            """, {"draft": draft_id, "after": cursor})
+            workspace = data.get("draftWorkspace") or {}
+            if workspace.get("id") != draft_id or workspace.get("draft_status") != "open":
+                raise ToolError("DRAFT_NOT_OPEN", "The requested draft is not open or not accessible")
+            page = data["draftWorkspaceEntities"]
+            for edge in page["edges"]:
+                node = edge["node"]
+                if (node["entity_type"] in allowed
+                        and (node.get("draftVersion") or {}).get("draft_operation") not in {"delete", "delete_linked"}):
+                    selected[node["id"]] = node
+            if not page["pageInfo"]["hasNextPage"]:
+                break
+            cursor = page["pageInfo"]["endCursor"]
+            if not cursor or cursor in seen_cursors:
+                raise ToolError("INVALID_PAGINATION", "OpenCTI did not advance the draft cursor")
+            seen_cursors.add(cursor)
+        else:
+            raise ToolError("DRAFT_TOO_LARGE", "Draft exceeds the enrichment scan limit")
+
+        by_type = {}
+        for kind in sorted({node["entity_type"] for node in selected.values()}):
+            available = self._draft_graphql(draft_id, """
+                query ($type: String!) { enrichmentConnectors(type: $type) { id name active } }
+            """, {"type": kind})["enrichmentConnectors"]
+            matches = {item["id"] for item in available if item["active"] and connector in (item["name"], item["id"])}
+            if len(matches) > 1:
+                raise ToolError("AMBIGUOUS_CONNECTOR", "Use the exact connector ID")
+            by_type[kind] = next(iter(matches), None)
+
+        items = [{"observable_id": node["id"], "type": node["entity_type"],
+                  "value": node.get("observable_value"), "connector_id": by_type[node["entity_type"]],
+                  "status": "planned" if by_type[node["entity_type"]] else "unsupported"}
+                 for node in selected.values()]
+        planned = sum(item["status"] == "planned" for item in items)
+        if not dry_run and planned > self.policy.max_bulk:
+            raise ToolError("BULK_LIMIT", "Too many enrichment jobs for one call")
+        if not dry_run:
+            for item in items:
+                if item["status"] != "planned":
+                    continue
+                try:
+                    data = self._draft_graphql(draft_id, """
+                        mutation ($id: ID!, $connector: ID!) {
+                          stixCoreObjectEdit(id: $id) { askEnrichment(connectorId: $connector) { id } }
+                        }
+                    """, {"id": item["observable_id"], "connector": item["connector_id"]})
+                    work = (data.get("stixCoreObjectEdit") or {}).get("askEnrichment") or {}
+                    if work.get("id"):
+                        item.update(status="queued", work_id=work["id"])
+                    else:
+                        item["status"] = "unconfirmed"
+                except Exception as error:
+                    # A timed-out mutation may already be queued; never retry it blindly.
+                    logger.warning("Draft enrichment submission unconfirmed: %s", type(error).__name__)
+                    item["status"] = "unconfirmed"
+        return {"draft_id": draft_id, "connector": connector, "dry_run": dry_run,
+                "counts": {state: sum(item["status"] == state for item in items)
+                           for state in ("planned", "unsupported", "queued", "unconfirmed")}, "items": items}
+
     def _authorize(self, dry_run: bool, confirm: bool) -> None:
         if dry_run:
             return
