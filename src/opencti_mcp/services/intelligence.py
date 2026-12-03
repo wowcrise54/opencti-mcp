@@ -102,7 +102,7 @@ class IntelligenceService:
             "pagination": page,
         }
 
-    def get_entity(self, entity_id: str) -> dict:
+    def get_entity(self, entity_id: str, *, extra_fields: tuple[str, ...] = ()) -> dict:
         entity_id = text_arg(
             entity_id,
             "entity_id",
@@ -127,7 +127,10 @@ class IntelligenceService:
             )
 
         return {
-            "data": summary(entity),
+            "data": {
+                **summary(entity),
+                **{field: entity[field] for field in extra_fields if field in entity},
+            },
         }
 
     def _find_observable(
