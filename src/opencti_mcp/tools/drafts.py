@@ -86,3 +86,40 @@ def register_draft_tools(mcp: MCPServer, factory) -> None:
             return _read_page(result["data"]["draftWorkspaceEntities"])
 
         return execute(operation)
+
+    @mcp.tool()
+    def get_draft_enrichment_summary(
+        draft_id: str, work_ids: list[str] | None = None,
+        limit: int = 25, cursor: str | None = None,
+    ) -> dict:
+        """Read draft changes and status of up to 25 work IDs returned by draft enrichment."""
+        def operation():
+            draft = get_draft_workspaces(draft_id)
+            if not draft["success"]:
+                raise ToolError(draft["error"]["code"], draft["error"]["message"])
+            changes = get_draft_entities(draft_id, limit=limit, cursor=cursor)
+            if not changes["success"]:
+                raise ToolError(changes["error"]["code"], changes["error"]["message"])
+            if len(work_ids or []) > 25:
+                raise ToolError("INVALID_ARGUMENT", "Expected at most 25 work IDs")
+            ids = list(dict.fromkeys(text_arg(work_id, "work_id", 512) for work_id in work_ids or []))
+            jobs = []
+            if ids:
+                fields = "id status processed_time completed_time errors { message }"
+                variables = {f"id{i}": work_id for i, work_id in enumerate(ids)}
+                declarations = ", ".join(f"${key}: ID!" for key in variables)
+                selections = " ".join(
+                    f"{key}: work(id: ${key}) {{ {fields} }}" for key in variables
+                )
+                result = factory.create().query(
+                    f"query DraftEnrichmentWorks({declarations}) {{ {selections} }}", variables,
+                )
+                jobs = [{"work_id": work_id, "work": result["data"].get(key)}
+                        for key, work_id in variables.items()]
+            return {
+                "data": {"draft": draft["data"], "changes": changes["data"],
+                         "submitted_works": jobs, "work_ids_verified_against_draft": False},
+                "pagination": changes["pagination"],
+            }
+
+        return execute(operation)

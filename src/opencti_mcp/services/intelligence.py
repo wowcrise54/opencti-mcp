@@ -36,7 +36,27 @@ OBSERVABLE_TYPES = {
     "Domain-Name",
     "Url",
     "Email-Addr",
+    "Hostname",
+    "StixFile",
 }
+
+REPORT_FIELDS = """
+    id standard_id entity_type name published confidence
+    createdBy { ... on Identity { id name } }
+    objectMarking { id definition }
+    externalReferences(first: 10) { edges { node { source_name url external_id } } }
+"""
+
+
+def parse_date(value: str | None) -> datetime | None:
+    if value is None:
+        return None
+    try:
+        date = datetime.fromisoformat(value)
+    except ValueError as exc:
+        raise ToolError("INVALID_ARGUMENT", "Expected an ISO 8601 date or timestamp") from exc
+    return date.replace(tzinfo=UTC) if date.tzinfo is None else date.astimezone(UTC)
+
 
 class IntelligenceService:
     def __init__(self, factory):
@@ -123,11 +143,14 @@ class IntelligenceService:
             )
 
         value = text_arg(value, "value", 2048)
+        is_file = observable_type == "StixFile"
+        if is_file and (len(value) != 64 or any(c not in "0123456789abcdefABCDEF" for c in value)):
+            raise ToolError("INVALID_ARGUMENT", "Expected a SHA-256 hash")
 
         raw = c.stix_cyber_observable.list(
             types=[observable_type],
             filters=filter_group(
-                eq("value", [value]),
+                eq("hashes.SHA-256" if is_file else "value", [value.lower() if is_file else value]),
             ),
             first=20,
             withPagination=True,
@@ -136,15 +159,11 @@ class IntelligenceService:
 
         items, pagination = unpack_page(raw)
 
-        exact = [
-            summary(x)
-            for x in items
-            if str(
-                x.get("observable_value")
-                or x.get("value")
-                or ""
-            ).casefold() == value.casefold()
-        ]
+        exact = []
+        for item in items:
+            found = str(item.get("observable_value") or item.get("value") or "")
+            if is_file or found.casefold() == value.casefold():
+                exact.append(summary(item))
 
         return {
             "value": value,
@@ -170,6 +189,93 @@ class IntelligenceService:
                 observable_type,
             ),
         }
+
+    def search_reports(self, query, since, limit, cursor) -> dict:
+        validate_page(limit, cursor)
+        published = parse_date(since)
+        client = self.factory.create()
+        items, page = unpack_page(client.report.list(
+            search=text_arg(query, "query", 256) if query is not None else None,
+            filters=filter_group(gte("published", published.isoformat())) if published else None,
+            orderBy="published", orderMode="desc", customAttributes=REPORT_FIELDS,
+            first=limit, after=cursor, withPagination=True,
+        ))
+        return {"data": {"items": items}, "pagination": page}
+
+    def get_entity_sightings(self, entity_id, since, until, limit, cursor) -> dict:
+        validate_page(limit, cursor)
+        entity_id = text_arg(entity_id, "entity_id", 200)
+        start, end = parse_date(since), parse_date(until)
+        if start and end and start > end:
+            raise ToolError("INVALID_ARGUMENT", "since must be at or before until")
+        items, page = unpack_page(self.factory.create().stix_sighting_relationship.list(
+            fromId=entity_id, lastSeenStart=start.isoformat() if start else None,
+            firstSeenStop=end.isoformat() if end else None,
+            orderBy="last_seen", orderMode="desc", first=limit, after=cursor,
+            withPagination=True,
+            customAttributes="""id first_seen last_seen attribute_count x_opencti_negative
+                to { ... on BasicObject { id entity_type representative { main } } }
+                createdBy { ... on Identity { id name } }""",
+        ))
+        return {"data": {"entity_id": entity_id, "items": items}, "pagination": page}
+
+    def get_ioc_evidence(self, value: str, observable_type: str) -> dict:
+        client = self.factory.create()
+        matches = self._find_observable(client, value, observable_type)
+        report_ids = set()
+        indicators = {}
+        truncated = matches["has_more_matches"]
+        for observable in matches["items"]:
+            report_ids.add(observable["id"])
+            result = client.query("""
+                query ObservableEvidence($id: String!) {
+                    stixCyberObservable(id: $id) {
+                        externalReferences(first: 10) { edges { node { source_name url external_id } } }
+                        indicators(first: 10) {
+                            edges { node {
+                                id name pattern valid_from valid_until revoked confidence x_opencti_score
+                                objectMarking { id definition }
+                                externalReferences(first: 10) { edges { node { source_name url external_id } } }
+                            } }
+                            pageInfo { hasNextPage }
+                        }
+                    }
+                }
+            """, {"id": observable["id"]})
+            evidence = result["data"]["stixCyberObservable"]
+            if evidence is None:
+                truncated = True
+                continue
+            observable["external_references"] = evidence["externalReferences"]["edges"]
+            linked = evidence["indicators"]
+            truncated |= linked["pageInfo"]["hasNextPage"]
+            observable["indicator_ids"] = []
+            for edge in linked["edges"]:
+                indicator = edge["node"]
+                indicator_id = indicator["id"]
+                report_ids.add(indicator_id)
+                indicators[indicator_id] = indicator
+                observable["indicator_ids"].append(indicator_id)
+
+        now = datetime.now(UTC)
+        for indicator in indicators.values():
+            start = parse_date(indicator["valid_from"])
+            end = parse_date(indicator["valid_until"])
+            indicator["active"] = (
+                indicator["revoked"] is False
+                and (start is None or start <= now)
+                and (end is None or now < end)
+            )
+
+        reports = []
+        if report_ids:
+            reports, page = unpack_page(client.report.list(
+                filters=filter_group(eq("objects", sorted(report_ids))),
+                customAttributes=REPORT_FIELDS, first=20, withPagination=True,
+            ))
+            truncated |= page["has_next_page"]
+        return {"data": {**matches, "indicators": list(indicators.values()),
+                         "reports": reports, "truncated": truncated}}
 
     def bulk_lookup_iocs(
         self,

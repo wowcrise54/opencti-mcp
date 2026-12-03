@@ -17,6 +17,27 @@ def register_read_tools(
     mcp: MCPServer, intelligence: IntelligenceService, iocs: IoCService
 ) -> None:
     @mcp.tool()
+    def get_ioc_evidence(value: str, observable_type: str) -> dict:
+        """Find exact OpenCTI observables, their linked indicators, and source reports."""
+        return execute(lambda: intelligence.get_ioc_evidence(value, observable_type))
+
+    @mcp.tool()
+    def search_reports(
+        query: str | None = None, since: str | None = None,
+        limit: int = 25, cursor: str | None = None,
+    ) -> dict:
+        """Search OpenCTI reports by text and optional ISO 8601 publication date."""
+        return execute(lambda: intelligence.search_reports(query, since, limit, cursor))
+
+    @mcp.tool()
+    def get_entity_sightings(
+        entity_id: str, since: str | None = None, until: str | None = None,
+        limit: int = 25, cursor: str | None = None,
+    ) -> dict:
+        """List sightings whose observation interval overlaps the ISO 8601 date range."""
+        return execute(lambda: intelligence.get_entity_sightings(entity_id, since, until, limit, cursor))
+
+    @mcp.tool()
     def export_by_label(label: str, format: Literal["json", "stix2"] = "json") -> dict:
         """Export all indicator pages for one label, including inactive indicators."""
         return execute(lambda: iocs.export_by_label(label, format))

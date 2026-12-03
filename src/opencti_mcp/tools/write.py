@@ -4,9 +4,21 @@ from mcp.server import MCPServer
 
 from opencti_mcp.core.common import execute
 from opencti_mcp.services.write import WriteService
+from opencti_mcp.tools.read import IoCInput
 
 
 def register_write_tools(mcp: MCPServer, service: WriteService) -> None:
+    @mcp.tool()
+    def prepare_incident_ioc_draft(
+        title: str, source_reference: str, items: list[IoCInput], marking_ids: list[str],
+        dry_run: bool = True, confirm: bool = False,
+    ) -> dict:
+        """Preview IOC reuse and creation, or save a marked draft for review."""
+        return execute(lambda: {"data": service.prepare_incident_ioc_draft(
+            title, source_reference, [item.model_dump() for item in items], marking_ids,
+            dry_run, confirm,
+        )})
+
 
     @mcp.tool()
     def commit_draft(draft_id: str, dry_run: bool = True, confirm: bool = False) -> dict:

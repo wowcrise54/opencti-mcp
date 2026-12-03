@@ -12,6 +12,7 @@ from stix2patterns.validator import run_validator
 
 from opencti_mcp.core.common import ToolError, eq, filter_group
 from opencti_mcp.infrastructure.client import OpenCTIClientFactory
+from opencti_mcp.services.intelligence import IntelligenceService
 
 logger = logging.getLogger(__name__)
 
@@ -225,6 +226,90 @@ class WriteService:
                 "CONFIRMATION_REQUIRED",
                 "Set confirm=true to execute the mutation",
             )
+
+    def prepare_incident_ioc_draft(
+        self, title: str, source_reference: str, items: list[dict], marking_ids: list[str],
+        dry_run: bool, confirm: bool,
+    ) -> dict:
+        title = self._validate_text(title)
+        source_reference = self._validate_text(source_reference, 1024)
+        marking_ids = self._validate_markings(marking_ids)
+        if not 1 <= len(items) <= self.policy.max_bulk:
+            raise ToolError("INVALID_ARGUMENT", f"Expected 1 to {self.policy.max_bulk} IOCs")
+        unique = {}
+        for item in items:
+            observable_type = item["observable_type"]
+            value = self._validate_observable(observable_type, item["value"])
+            unique[observable_type, value] = None
+
+        self._authorize(dry_run, confirm)
+        api = self.factory.create()
+        self._verify_markings(api, marking_ids)
+        intelligence = IntelligenceService(self.factory)
+        plan = []
+        for observable_type, value in unique:
+            matches = intelligence._find_observable(api, value, observable_type)
+            existing_ids = [item["id"] for item in matches["items"]]
+            if matches["has_more_matches"] or len(existing_ids) > 1:
+                raise ToolError("AMBIGUOUS_IOC", "More than one observable matches an IOC")
+            plan.append({"observable_type": observable_type, "value": value,
+                         "existing_id": next(iter(existing_ids), None)})
+        result = {"title": title, "source_reference": source_reference, "items": plan}
+        if dry_run:
+            return {**result, "status": "dry_run"}
+
+        draft = api.query("""
+            mutation IncidentDraft($input: DraftWorkspaceAddInput!) {
+                draftWorkspaceAdd(input: $input) { id }
+            }
+        """, {"input": {"name": title}})["data"].get("draftWorkspaceAdd")
+        if not draft or not draft.get("id"):
+            raise ToolError("UNCONFIRMED", "OpenCTI did not confirm draft creation")
+        draft_id = draft["id"]
+        result["draft_id"] = draft_id
+        suffix = f" [{draft_id}]"
+        object_ids = []
+        try:
+            for entry in plan:
+                entity_id = entry["existing_id"]
+                if entity_id is None:
+                    observable_type, value = entry["observable_type"], entry["value"]
+                    key = observable_type.replace("-", "")
+                    inputs = {"value": value}
+                    if observable_type == "StixFile":
+                        inputs = {"hashes": [{"algorithm": "SHA-256", "hash": value}]}
+                    data = self._draft_graphql(draft_id, f"""
+                        mutation DraftObservable($type: String!, $observable: {key}AddInput, $markings: [String]) {{
+                            stixCyberObservableAdd(type: $type, {key}: $observable,
+                                objectMarking: $markings, update: false, createIndicator: false) {{ id }}
+                        }}
+                    """, {"type": observable_type, "observable": inputs, "markings": marking_ids})
+                    entity_id = data["stixCyberObservableAdd"]["id"]
+                    if not entity_id:
+                        raise ToolError("UNCONFIRMED", "OpenCTI did not confirm observable creation")
+                entry["observable_id"] = entity_id
+                object_ids.append(entity_id)
+
+            data = self._draft_graphql(draft_id, """
+                mutation DraftGrouping($input: GroupingAddInput!) {
+                    groupingAdd(input: $input) { id }
+                }
+            """, {"input": {
+                "name": title[:255 - len(suffix)] + suffix,
+                "context": "suspicious-activity",
+                "description": source_reference,
+                "objects": object_ids,
+                "objectMarking": marking_ids,
+                "update": False,
+            }})
+            grouping_id = data["groupingAdd"]["id"]
+            if not grouping_id:
+                raise ToolError("UNCONFIRMED", "OpenCTI did not confirm grouping creation")
+        except Exception as exc:
+            logger.warning("Incident draft preparation interrupted: %s", type(exc).__name__)
+            return {**result, "status": "incomplete",
+                    "message": "Review this draft before retrying. An unconfirmed write may have succeeded."}
+        return {**result, "status": "prepared", "grouping_id": grouping_id}
 
     @staticmethod
     def _validate_id(value: str) -> str:
