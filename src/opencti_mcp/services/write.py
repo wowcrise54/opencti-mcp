@@ -54,6 +54,58 @@ class WriteService:
         self.factory = factory
         self.policy = policy or WritePolicy()
 
+    def commit_draft(self, draft_id: str, dry_run: bool, confirm: bool) -> dict:
+        draft_id = self._validate_id(draft_id)
+        self._authorize(dry_run, confirm)
+        if dry_run:
+            return {"status": "dry_run", "draft_id": draft_id}
+        result = self.factory.create().query(
+            """mutation CommitDraft($id: ID!) {
+                draftWorkspaceValidate(id: $id) { id status }
+            }""",
+            {"id": draft_id},
+        )
+        work = result["data"]["draftWorkspaceValidate"]
+        if not work or not work.get("id"):
+            raise ToolError("UNCONFIRMED", "OpenCTI did not return a validation job")
+        return {"status": "submitted", "draft_id": draft_id, "work": work}
+
+    def discard_draft(self, draft_id: str, dry_run: bool, confirm: bool) -> dict:
+        draft_id = self._validate_id(draft_id)
+        self._authorize(dry_run, confirm)
+        if dry_run:
+            return {"status": "dry_run", "draft_id": draft_id}
+        result = self.factory.create().query(
+            "mutation DiscardDraft($id: ID!) { draftWorkspaceDelete(id: $id) }",
+            {"id": draft_id},
+        )
+        deleted = result["data"]["draftWorkspaceDelete"]
+        if not deleted:
+            raise ToolError("UNCONFIRMED", "OpenCTI did not confirm draft deletion")
+        return {"status": "deleted", "draft_id": deleted}
+
+    def delete_entities(self, entity_ids: list[str], dry_run: bool, confirm: bool) -> dict:
+        if not 1 <= len(entity_ids) <= self.policy.max_bulk:
+            raise ToolError("BATCH_LIMIT", "Invalid bulk write size")
+        ids = list(dict.fromkeys(self._validate_id(item) for item in entity_ids))
+        self._authorize(dry_run, confirm)
+        if dry_run:
+            return {"status": "dry_run", "entity_ids": ids}
+        client = self.factory.create()
+        items = []
+        for entity_id in ids:
+            try:
+                result = client.query(
+                    "mutation DeleteEntity($id: ID!) { stixCoreObjectEdit(id: $id) { delete } }",
+                    {"id": entity_id},
+                )
+                deleted = (result["data"]["stixCoreObjectEdit"] or {}).get("delete")
+                items.append({"id": entity_id, "status": "deleted" if deleted else "unconfirmed"})
+            except Exception:
+                logger.error("Entity deletion unconfirmed for entity_id=%s", entity_id)
+                items.append({"id": entity_id, "status": "unconfirmed"})
+        return {"items": items, "complete": all(item["status"] == "deleted" for item in items)}
+
     def _authorize(self, dry_run: bool, confirm: bool) -> None:
         if dry_run:
             return

@@ -9,6 +9,25 @@ from opencti_mcp.services.write import WriteService
 def register_write_tools(mcp: MCPServer, service: WriteService) -> None:
 
     @mcp.tool()
+    def commit_draft(draft_id: str, dry_run: bool = True, confirm: bool = False) -> dict:
+        """Submit a draft for asynchronous validation and publication."""
+        return execute(lambda: {"data": service.commit_draft(draft_id, dry_run, confirm)})
+
+    @mcp.tool()
+    def discard_draft(draft_id: str, dry_run: bool = True, confirm: bool = False) -> dict:
+        """Delete a draft workspace and discard its changes."""
+        return execute(lambda: {"data": service.discard_draft(draft_id, dry_run, confirm)})
+
+    @mcp.tool()
+    def delete_entities(
+        entity_ids: list[str], dry_run: bool = True, confirm: bool = False,
+    ) -> dict:
+        """Delete explicit STIX core object IDs and report each result."""
+        return execute(lambda: {"data": service.delete_entities(entity_ids, dry_run, confirm)})
+
+    mcp.tool(name="delete_entitites")(delete_entities)
+
+    @mcp.tool()
     def create_indicator(
         name: str,
         pattern: str,

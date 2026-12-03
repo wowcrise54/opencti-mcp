@@ -65,6 +65,21 @@ class IoCService:
     def __init__(self, factory):
         self.factory = factory
 
+    def count_by_label(self, label: str, entity_types: list[str] | None = None) -> dict:
+        if entity_types and len(entity_types) > 20:
+            raise ToolError("INVALID_ARGUMENT", "Supply at most 20 entity types")
+        client = self.factory.create()
+        result = client.query(
+            """query CountByLabel($types: [String], $filters: FilterGroup) {
+                stixCoreObjects(first: 1, types: $types, filters: $filters) {
+                    pageInfo { globalCount }
+                }
+            }""",
+            {"types": entity_types or None, "filters": filter_group(self._label_filter(client, [label]))},
+        )
+        count = result["data"]["stixCoreObjects"]["pageInfo"]["globalCount"]
+        return {"data": {"label": label, "count": count}}
+
     @staticmethod
     def _label_filter(client, labels: list[str]) -> dict:
         if not 1 <= len(labels) <= 20:
