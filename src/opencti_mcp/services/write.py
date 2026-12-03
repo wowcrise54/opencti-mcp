@@ -1087,3 +1087,102 @@ class WriteService:
         )
         items, page = unpack_page(raw)
         return {"data": {"entity_id": target["id"], "items": items}, "pagination": page}
+
+    def create_label(self, value: str, color: str | None, dry_run: bool, confirm: bool) -> dict:
+        value = self._validate_text(value)
+        if color is not None and not re.fullmatch(r"#[0-9a-fA-F]{6}", color):
+            raise ToolError("INVALID_COLOR", "color must be a #RRGGBB hex color")
+        self._authorize(dry_run, confirm)
+        if dry_run:
+            return {"status": "dry_run", "value": value, "color": color}
+
+        api = self.factory.create()
+        existing = api.label.read(filters=filter_group(eq("value", [value])))
+        if existing:
+            return {**existing, "status": "already_exists"}
+        label = api.label.create(value=value, color=color)
+        self._result(label, "create_label")
+        return {**label, "status": "created"}
+
+    def set_entity_status(self, entity_id: str, status_id: str, dry_run: bool, confirm: bool) -> dict:
+        entity_id = self._validate_id(entity_id)
+        status_id = self._validate_id(status_id)
+        self._authorize(dry_run, confirm)
+        if dry_run:
+            return {"status": "dry_run", "id": entity_id, "status_id": status_id}
+
+        api = self.factory.create()
+        target, kind = self._read_target(api, entity_id)
+        workflow = workflow_statuses(api, target["entity_type"])
+        if not workflow["workflowEnabled"] or not any(
+            status["id"] == status_id and not status.get("disabled")
+            for status in workflow["statuses"]
+        ):
+            raise ToolError("INVALID_STATUS", "Status is not enabled for the entity's workflow")
+
+        handler = getattr(api, LIFECYCLE_HANDLERS[kind][0])
+        updated = handler.update_field(
+            id=target["id"], input=[{"key": "x_opencti_workflow_id", "value": [status_id]}],
+        )
+        return {**self._result(updated, "set_entity_status"), "status": "updated", "status_id": status_id}
+
+    def add_external_reference(
+        self, entity_id: str, source_name: str, url: str | None, external_id: str | None,
+        description: str | None, dry_run: bool, confirm: bool,
+    ) -> dict:
+        entity_id = self._validate_id(entity_id)
+        reference = {"source_name": self._validate_text(source_name)}
+        if url is not None:
+            url = self._validate_text(url, 2048)
+            try:
+                parsed = urlsplit(url)
+                valid = parsed.scheme in {"http", "https"} and parsed.hostname and not (
+                    parsed.username or parsed.password or any(char.isspace() for char in url)
+                )
+            except ValueError:
+                valid = False
+            if not valid:
+                raise ToolError("INVALID_URL", "url must be an absolute HTTP(S) URL without credentials")
+            reference["url"] = url
+        if external_id is not None:
+            reference["external_id"] = self._validate_text(external_id)
+        if description is not None:
+            reference["description"] = self._validate_text(description, 16000)
+        if not (url or external_id):
+            raise ToolError("INVALID_REFERENCE", "Provide a URL or external_id")
+        self._authorize(dry_run, confirm)
+        if dry_run:
+            return {"status": "dry_run", "id": entity_id, "reference": reference}
+
+        api = self.factory.create()
+        target, kind = self._read_target(api, entity_id)
+        created = api.external_reference.create(**reference)
+        self._result(created, "add_external_reference")
+        edit = "stixCoreRelationshipEdit" if kind == "relationship" else "stixCoreObjectEdit"
+        result = api.query(f"""
+            mutation AttachReference($id: ID!, $input: StixRefRelationshipAddInput!) {{
+                {edit}(id: $id) {{ relationAdd(input: $input) {{ id }} }}
+            }}
+        """, {"id": target["id"], "input": {
+            "toId": created["id"], "relationship_type": "external-reference",
+        }})
+        relation = (result["data"][edit] or {}).get("relationAdd")
+        self._result(relation, "attach_external_reference")
+        return {
+            "status": "attached", "id": target["id"], "reference_id": created["id"],
+            "relationship_id": relation["id"],
+        }
+
+
+def workflow_statuses(api, entity_type: str) -> dict:
+    response = api.query("""
+        query WorkflowStatuses($type: String!) {
+            subType(id: $type) {
+                id workflowEnabled statuses { id order disabled template { name color } }
+            }
+        }
+    """, {"type": entity_type})
+    workflow = response["data"]["subType"]
+    if workflow is None:
+        raise ToolError("NOT_FOUND", "OpenCTI returned no workflow metadata for this type")
+    return workflow

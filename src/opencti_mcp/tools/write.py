@@ -68,7 +68,7 @@ def register_write_tools(mcp: MCPServer, service: WriteService) -> None:
         dry_run: bool = True,
         confirm: bool = False,
     ) -> dict:
-        """create indicator in OpenCTI with dry-run by default."""
+        """Create an indicator with dry-run by default. Call list_marking_definitions for marking_ids."""
         return execute(lambda: {"data": service.create_indicator(
             name=name,
             pattern=pattern,
