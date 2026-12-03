@@ -195,3 +195,55 @@ class IoCService:
         if not labels:
             raise ToolError("INVALID_ARGUMENT", "Supply at least one feed label")
         return self.export(format, labels, None, None, True, None, limit, cursor)
+
+    def export_by_label(self, label: str, format: str) -> dict:
+        client = self.factory.create()
+        filters = filter_group(self._label_filter(client, [label]))
+        stix = format == "stix2"
+        fields = "toStix" if stix else "id standard_id name pattern x_opencti_score confidence revoked valid_until"
+        query = f"""query ExportByLabel($filters: FilterGroup, $after: ID, $stix: Boolean!) {{
+            indicators(first: 100, filters: $filters, after: $after, toStix: $stix) {{
+                pageInfo {{ hasNextPage endCursor }}
+                edges {{ node {{ {fields} }} }}
+            }}
+        }}"""
+        prefix = (
+            f'{{"type":"bundle","id":"bundle--{uuid4()}","objects":[' if stix else "["
+        )
+        suffix = "]}" if stix else "]"
+        size = len(prefix) + len(suffix)
+        records = []
+        seen_ids = set()
+        seen_cursors = set()
+        cursor = None
+        for _ in range(100):
+            result = client.query(query, {"filters": filters, "after": cursor, "stix": stix})
+            connection = result["data"]["indicators"]
+            for edge in connection["edges"]:
+                record = edge["node"]
+                if stix:
+                    record = json.loads(record["toStix"])
+                    if record.get("type") != "indicator":
+                        raise ToolError("UPSTREAM_BAD_RESPONSE", "Expected a STIX indicator")
+                if record["id"] in seen_ids:
+                    continue
+                encoded = json.dumps(record, ensure_ascii=False, separators=(",", ":"))
+                size += len(encoded.encode("utf-8")) + bool(records)
+                if size > 2_000_000:
+                    raise ToolError("EXPORT_TOO_LARGE", "Full export exceeds 2 MB; use export_indicators with a cursor")
+                records.append(encoded)
+                seen_ids.add(record["id"])
+            page = connection["pageInfo"]
+            if not page["hasNextPage"]:
+                content = prefix + ",".join(records) + suffix
+                return {"data": {"export": {
+                    "format": format, "content": content,
+                    "mime_type": "application/stix+json" if stix else "application/json",
+                    "count": len(records), "sha256": sha256(content.encode("utf-8")).hexdigest(),
+                    "truncated": False,
+                }}}
+            cursor = page["endCursor"]
+            if not cursor or cursor in seen_cursors:
+                raise ToolError("UPSTREAM_BAD_RESPONSE", "OpenCTI returned a missing or repeated export cursor")
+            seen_cursors.add(cursor)
+        raise ToolError("EXPORT_TOO_LARGE", "Full export exceeds 100 pages; use export_indicators with a cursor")

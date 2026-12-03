@@ -17,6 +17,11 @@ def register_read_tools(
     mcp: MCPServer, intelligence: IntelligenceService, iocs: IoCService
 ) -> None:
     @mcp.tool()
+    def export_by_label(label: str, format: Literal["json", "stix2"] = "json") -> dict:
+        """Export all indicator pages for one label, including inactive indicators."""
+        return execute(lambda: iocs.export_by_label(label, format))
+
+    @mcp.tool()
     def count_by_label(label: str, entity_types: list[str] | None = None) -> dict:
         """Count accessible STIX core objects with a label, optionally restricted to types."""
         return execute(lambda: iocs.count_by_label(label, entity_types))
