@@ -216,13 +216,13 @@ class IntelligenceService:
             firstSeenStop=end.isoformat() if end else None,
             orderBy="last_seen", orderMode="desc", first=limit, after=cursor,
             withPagination=True,
-            customAttributes="""id first_seen last_seen attribute_count x_opencti_negative
+            customAttributes="""id first_seen last_seen attribute_count x_opencti_negative description
                 to { ... on BasicObject { id entity_type representative { main } } }
                 createdBy { ... on Identity { id name } }""",
         ))
         return {"data": {"entity_id": entity_id, "items": items}, "pagination": page}
 
-    def get_ioc_evidence(self, value: str, observable_type: str) -> dict:
+    def get_ioc_evidence(self, value: str, observable_type: str, *, include_jobs: bool = False) -> dict:
         client = self.factory.create()
         matches = self._find_observable(client, value, observable_type)
         report_ids = set()
@@ -231,30 +231,58 @@ class IntelligenceService:
         for observable in matches["items"]:
             report_ids.add(observable["id"])
             result = client.query("""
-                query ObservableEvidence($id: String!) {
+                query ObservableEvidence($id: String!, $jobs: Boolean!) {
                     stixCyberObservable(id: $id) {
-                        externalReferences(first: 10) { edges { node { source_name url external_id } } }
+                        x_opencti_score x_opencti_stix_ids
+                        createdBy { id name }
+                        creators { id name entity_type }
+                        jobs(first: 10) @include(if: $jobs) {
+                            id status draft_context connector { id name connector_type }
+                        }
+                        externalReferences(first: 10) {
+                            edges { node { source_name url external_id } }
+                            pageInfo { hasNextPage }
+                        }
                         indicators(first: 10) {
                             edges { node {
                                 id name pattern valid_from valid_until revoked confidence x_opencti_score
+                                standard_id x_opencti_stix_ids
+                                createdBy { id name }
+                                creators { id name entity_type }
                                 objectMarking { id definition }
-                                externalReferences(first: 10) { edges { node { source_name url external_id } } }
+                                externalReferences(first: 10) {
+                                    edges { node { source_name url external_id } }
+                                    pageInfo { hasNextPage }
+                                }
                             } }
                             pageInfo { hasNextPage }
                         }
                     }
                 }
-            """, {"id": observable["id"]})
+            """, {"id": observable["id"], "jobs": include_jobs})
             evidence = result["data"]["stixCyberObservable"]
             if evidence is None:
                 truncated = True
                 continue
-            observable["external_references"] = evidence["externalReferences"]["edges"]
+            for key in ("x_opencti_score", "x_opencti_stix_ids", "createdBy", "creators"):
+                observable[key] = evidence.get(key)
+            if include_jobs:
+                jobs = evidence.get("jobs")
+                observable["enrichment_jobs"] = None if jobs is None else [
+                    job for job in jobs if job and not job.get("draft_context")
+                    and (job.get("connector") or {}).get("connector_type") == "INTERNAL_ENRICHMENT"
+                ]
+                observable["job_history_may_be_truncated"] = len(jobs or []) >= 10
+            refs = evidence["externalReferences"]
+            observable["external_references"] = refs["edges"] if refs else []
+            observable["external_references_truncated"] = refs["pageInfo"]["hasNextPage"] if refs else None
             linked = evidence["indicators"]
             truncated |= linked["pageInfo"]["hasNextPage"]
             observable["indicator_ids"] = []
             for edge in linked["edges"]:
                 indicator = edge["node"]
+                refs = indicator["externalReferences"]
+                indicator["external_references_truncated"] = refs["pageInfo"]["hasNextPage"] if refs else None
                 indicator_id = indicator["id"]
                 report_ids.add(indicator_id)
                 indicators[indicator_id] = indicator

@@ -20,6 +20,7 @@ from opencti_mcp.tools.attack import register_attack_tools
 from opencti_mcp.tools.cti import register_cti_tools
 from opencti_mcp.tools.drafts import register_draft_tools
 from opencti_mcp.tools.graph import register_graph_tools
+from opencti_mcp.tools.ioc_enrichment import register_ioc_enrichment_tools
 from opencti_mcp.tools.metadata import register_metadata_tools
 from opencti_mcp.tools.platform import register_platform_tools
 from opencti_mcp.tools.read import register_read_tools
@@ -38,6 +39,7 @@ def create_server(settings: Settings | None = None) -> MCPServer:
     register_platform_tools(server, factory)
     write = WriteService(factory, WritePolicy.from_env())
     register_write_tools(server, write)
+    register_ioc_enrichment_tools(server, factory, intelligence, write)
     register_metadata_tools(server, factory, write)
     return server
 
