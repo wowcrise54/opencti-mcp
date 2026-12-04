@@ -9,20 +9,28 @@ from starlette.datastructures import Headers
 from starlette.responses import Response
 
 from opencti_mcp.config import Settings
+from opencti_mcp.core.security import ToolGroup, ToolProfile
 from opencti_mcp.infrastructure.client import OpenCTIClientFactory
+from opencti_mcp.services.analytics import AnalyticsService
 from opencti_mcp.services.attack import AttackService
+from opencti_mcp.services.cases import CaseService, CaseWriteService
 from opencti_mcp.services.cti import CTIService
 from opencti_mcp.services.graph import GraphService
 from opencti_mcp.services.intelligence import IntelligenceService
 from opencti_mcp.services.ioc import IoCService
+from opencti_mcp.services.stix import StixService
 from opencti_mcp.services.write import WritePolicy, WriteService
 from opencti_mcp.tools.attack import register_attack_tools
+from opencti_mcp.tools.analytics import register_analytics_tools
+from opencti_mcp.tools.cases import register_case_tools
 from opencti_mcp.tools.cti import register_cti_tools
-from opencti_mcp.tools.drafts import register_draft_tools
+from opencti_mcp.tools.drafts import register_draft_tools, register_draft_write_tools
 from opencti_mcp.tools.graph import register_graph_tools
+from opencti_mcp.tools.import_export import register_import_export_tools
 from opencti_mcp.tools.ioc_enrichment import register_ioc_enrichment_tools
 from opencti_mcp.tools.metadata import register_metadata_tools
 from opencti_mcp.tools.platform import register_platform_tools
+from opencti_mcp.tools.prompts import register_prompts
 from opencti_mcp.tools.read import register_read_tools
 from opencti_mcp.tools.write import register_write_tools
 
@@ -31,16 +39,29 @@ def create_server(settings: Settings | None = None) -> MCPServer:
     factory = OpenCTIClientFactory(settings or Settings.from_env())
     intelligence = IntelligenceService(factory)
     server = MCPServer("OpenCTI MCP")
-    register_read_tools(server, intelligence, IoCService(factory))
-    register_graph_tools(server, GraphService(factory, intelligence))
-    register_cti_tools(server, CTIService(factory, intelligence))
-    register_attack_tools(server, AttackService(factory, intelligence))
-    register_draft_tools(server, factory)
-    register_platform_tools(server, factory)
     write = WriteService(factory, WritePolicy.from_env())
-    register_write_tools(server, write)
-    register_ioc_enrichment_tools(server, factory, intelligence, write)
-    register_metadata_tools(server, factory, write)
+    groups = {
+        "read": (register_read_tools, intelligence, IoCService(factory)),
+        "graph": (register_graph_tools, GraphService(factory, intelligence)),
+        "cti": (register_cti_tools, CTIService(factory, intelligence)),
+        "attack": (register_attack_tools, AttackService(factory, intelligence)),
+        "analytics": (register_analytics_tools, AnalyticsService(factory)),
+        "drafts": (register_draft_tools, factory),
+        "platform": (register_platform_tools, factory),
+        "import_export": (register_import_export_tools, StixService(factory), write),
+        "cases": (register_case_tools, CaseService(factory), CaseWriteService(write)),
+        "write": (register_write_tools, write),
+        "ioc_enrichment": (register_ioc_enrichment_tools, factory, intelligence, write),
+        "metadata": (register_metadata_tools, factory, write),
+    }
+    profile = ToolProfile(set(groups))
+    for group, (register, *services) in groups.items():
+        registry = ToolGroup(server, profile, group)
+        options = {"resources": registry} if group in {"metadata", "platform"} and group in profile.groups else {}
+        register(registry, *services, **options)
+        if group == "drafts":
+            register_draft_write_tools(registry, write)
+    register_prompts(server, profile.groups)
     return server
 
 

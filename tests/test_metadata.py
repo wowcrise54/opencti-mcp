@@ -108,3 +108,16 @@ def test_attach_external_reference_returns_reference_and_relationship_ids():
     assert api.query.call_args.args[1] == {
         "id": "canonical-id", "input": {"toId": "reference-id", "relationship_type": "external-reference"},
     }
+
+def test_schema_catalog_is_reused_between_type_reads():
+    api = Mock()
+    api.query.return_value = {"data": {"schemaAttributes": [
+        {"type": "Indicator", "attributes": []},
+        {"type": "Malware", "attributes": []},
+    ]}}
+    tools = {}
+    mcp = SimpleNamespace(tool=lambda: lambda fn: tools.setdefault(fn.__name__, fn))
+    register_metadata_tools(mcp, SimpleNamespace(create=lambda: api), None)
+    assert tools["get_entity_schema"]("Indicator")["success"]
+    assert tools["get_entity_schema"]("Malware")["success"]
+    assert api.query.call_count == 1

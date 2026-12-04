@@ -11,7 +11,9 @@ from urllib.parse import urlsplit
 from stix2patterns.validator import run_validator
 
 from opencti_mcp.core.common import ToolError, eq, filter_group, summary, unpack_page, validate_page
+from opencti_mcp.core.idempotency import IdempotencyStore
 from opencti_mcp.infrastructure.client import OpenCTIClientFactory
+from opencti_mcp.infrastructure.graphql import draft_graphql
 from opencti_mcp.services.intelligence import IntelligenceService
 
 logger = logging.getLogger(__name__)
@@ -71,6 +73,7 @@ class WriteService:
     ):
         self.factory = factory
         self.policy = policy or WritePolicy()
+        self.idempotency = IdempotencyStore()
 
     def commit_draft(self, draft_id: str, dry_run: bool, confirm: bool) -> dict:
         draft_id = self._validate_id(draft_id)
@@ -125,30 +128,7 @@ class WriteService:
         return {"items": items, "complete": all(item["status"] == "deleted" for item in items)}
 
     def _draft_graphql(self, draft_id: str, query: str, variables: dict) -> dict:
-        import requests
-
-        settings = self.factory.settings
-        response = requests.post(
-            f"{settings.url}/graphql",
-            headers={"Authorization": f"Bearer {settings.token}", "opencti-draft-id": draft_id},
-            json={"query": query, "variables": variables},
-            verify=settings.verify_tls,
-            timeout=settings.timeout,
-            allow_redirects=False,
-        )
-        try:
-            payload = response.json()
-        except ValueError:
-            response.raise_for_status()
-            raise ToolError("ENRICHMENT_API_ERROR", "OpenCTI returned an invalid draft response")
-        for error in payload.get("errors") or []:
-            extensions = error.get("extensions") or {}
-            if "DRAFT_LOCKED" in (error.get("name"), extensions.get("code")):
-                raise ToolError("DRAFT_LOCKED", "OpenCTI reports that the draft is locked")
-        response.raise_for_status()
-        if payload.get("errors") or not isinstance(payload.get("data"), dict):
-            raise ToolError("ENRICHMENT_API_ERROR", "OpenCTI rejected the draft operation")
-        return payload["data"]
+        return draft_graphql(self.factory.settings, draft_id, query, variables)
 
     def enrich_draft_observables(
         self, draft_id: str, connector: str, dry_run: bool = True, confirm: bool = False,
@@ -254,6 +234,63 @@ class WriteService:
                 "Set confirm=true to execute the mutation",
             )
 
+    def create_draft_workspace(
+        self, name: str, dry_run: bool, confirm: bool, idempotency_key: str | None = None,
+    ) -> dict:
+        name = self._validate_text(name)
+        if idempotency_key is not None:
+            idempotency_key = self._validate_text(idempotency_key, 128)
+        self._authorize(dry_run, confirm)
+        if dry_run:
+            return {"status": "dry_run", "name": name}
+
+        def create():
+            draft_id = self._create_draft(self.factory.create(), name)
+            return {"status": "created", "name": name, "draft_id": draft_id}
+
+        return self.idempotency.run("create_draft_workspace", idempotency_key, (name,), create)
+
+    def _draft_metadata_patch(self, name: str | None, description: str | None) -> list[dict]:
+        patch = []
+        if name is not None:
+            patch.append({"key": "name", "value": [self._validate_text(name)]})
+        if description is not None:
+            if len(description) > 16000:
+                raise ToolError("INVALID_ARGUMENT", "Description exceeds 16000 characters")
+            patch.append({"key": "description", "value": [description]})
+        if not patch:
+            raise ToolError("INVALID_ARGUMENT", "Supply a name or description")
+        return patch
+
+    def update_draft_workspace(
+        self, draft_id: str, name: str | None, description: str | None,
+        dry_run: bool, confirm: bool,
+    ) -> dict:
+        draft_id = self._validate_id(draft_id)
+        patch = self._draft_metadata_patch(name, description)
+        self._authorize(dry_run, confirm)
+        if dry_run:
+            return {"status": "dry_run", "draft_id": draft_id, "patch": patch}
+        result = self.factory.create().query("""
+            mutation UpdateDraft($id: ID!, $input: [EditInput!]!) {
+                draftWorkspaceFieldPatch(id: $id, input: $input) { id name description }
+            }
+        """, {"id": draft_id, "input": patch})["data"]["draftWorkspaceFieldPatch"]
+        if not result or result.get("id") != draft_id:
+            raise ToolError("UNCONFIRMED", "OpenCTI did not confirm the requested draft update")
+        return result
+
+    @staticmethod
+    def _create_draft(api, name: str) -> str:
+        draft = api.query("""
+            mutation CreateDraft($input: DraftWorkspaceAddInput!) {
+                draftWorkspaceAdd(input: $input) { id }
+            }
+        """, {"input": {"name": name}})["data"].get("draftWorkspaceAdd")
+        if not draft or not draft.get("id"):
+            raise ToolError("UNCONFIRMED", "OpenCTI did not confirm draft creation")
+        return draft["id"]
+
     def prepare_incident_ioc_draft(
         self, title: str, source_reference: str, items: list[dict], marking_ids: list[str],
         dry_run: bool, confirm: bool,
@@ -285,14 +322,7 @@ class WriteService:
         if dry_run:
             return {**result, "status": "dry_run"}
 
-        draft = api.query("""
-            mutation IncidentDraft($input: DraftWorkspaceAddInput!) {
-                draftWorkspaceAdd(input: $input) { id }
-            }
-        """, {"input": {"name": title}})["data"].get("draftWorkspaceAdd")
-        if not draft or not draft.get("id"):
-            raise ToolError("UNCONFIRMED", "OpenCTI did not confirm draft creation")
-        draft_id = draft["id"]
+        draft_id = self._create_draft(api, title)
         result["draft_id"] = draft_id
         suffix = f" [{draft_id}]"
         object_ids = []
@@ -521,7 +551,11 @@ class WriteService:
         valid_until: str | None = None,
         dry_run: bool = True,
         confirm: bool = False,
+        *,
+        draft_id: str | None = None,
     ) -> dict:
+        if draft_id is not None:
+            draft_id = self._validate_id(draft_id)
         name = self._validate_text(name)
         pattern = self._validate_text(pattern, 8192)
         score = self._validate_score(score)
@@ -573,12 +607,10 @@ class WriteService:
                 "main_observable_type": main_observable_type,
                 "marking_ids": marking_ids,
                 "validated": True,
+                **({"draft_id": draft_id} if draft_id is not None else {}),
             }
 
-        api = self.factory.create()
-        self._verify_markings(api, marking_ids)
-
-        result = api.indicator.create(
+        inputs = dict(
             name=name,
             description=description,
             pattern_type="stix",
@@ -593,7 +625,13 @@ class WriteService:
             x_opencti_create_observables=False,
             update=False,
         )
-
+        if draft_id is not None:
+            return self._create_draft_object(
+                draft_id, "indicatorAdd", "IndicatorAddInput", inputs,
+            )
+        api = self.factory.create()
+        self._verify_markings(api, marking_ids)
+        result = api.indicator.create(**inputs)
         return self._result(result, "create_indicator")
 
     def create_observable(
@@ -629,6 +667,12 @@ class WriteService:
         api = self.factory.create()
         self._verify_markings(api, marking_ids)
 
+        return self._create_observable(api, observable_type, value, marking_ids, description, score)
+
+    def _create_observable(
+        self, api, observable_type: str, value: str, marking_ids: list[str],
+        description: str = "", score: int = 50,
+    ) -> dict:
         arguments = {
             "objectMarking": marking_ids,
             "x_opencti_score": score,
@@ -663,7 +707,11 @@ class WriteService:
         confidence: int = 50,
         dry_run: bool = True,
         confirm: bool = False,
+        *,
+        draft_id: str | None = None,
     ) -> dict:
+        if draft_id is not None:
+            draft_id = self._validate_id(draft_id)
         from_id = self._validate_id(from_id)
         to_id = self._validate_id(to_id)
         marking_ids = self._validate_markings(marking_ids)
@@ -693,7 +741,16 @@ class WriteService:
                 "to_id": to_id,
                 "relationship_type": relationship_type,
                 "marking_ids": marking_ids,
+                **({"draft_id": draft_id} if draft_id is not None else {}),
             }
+
+        if draft_id is not None:
+            return self._create_draft_object(
+                draft_id, "stixCoreRelationshipAdd", "StixCoreRelationshipAddInput",
+                {"fromId": from_id, "toId": to_id, "relationship_type": relationship_type,
+                 "description": description, "confidence": confidence,
+                 "objectMarking": marking_ids, "update": False},
+            )
 
         api = self.factory.create()
         self._verify_markings(api, marking_ids)
@@ -731,6 +788,119 @@ class WriteService:
         )
 
         return self._result(result, "create_relationship")
+
+    def update_draft_entity(
+        self, draft_id: str, entity_id: str, name: str | None, description: str | None,
+        dry_run: bool, confirm: bool,
+    ) -> dict:
+        draft_id = self._validate_id(draft_id)
+        entity_id = self._validate_id(entity_id)
+        patch = self._draft_metadata_patch(name, description)
+        self._authorize(dry_run, confirm)
+        if dry_run:
+            return {"status": "dry_run", "draft_id": draft_id, "id": entity_id, "patch": patch}
+        self._require_open_draft(draft_id)
+        target = self._draft_graphql(draft_id, """
+            query DraftEntity($id: String!) {
+                stixCoreObject(id: $id) { id parent_types draftVersion { draft_operation } }
+            }
+        """, {"id": entity_id}).get("stixCoreObject") or {}
+        operation = (target.get("draftVersion") or {}).get("draft_operation")
+        if operation not in {"create", "update", "update_linked"}:
+            raise ToolError("NOT_IN_DRAFT", "The object has no editable change in this draft")
+        if "Stix-Domain-Object" not in target.get("parent_types", []):
+            raise ToolError("UNSUPPORTED_TYPE", "Name and description edits require a STIX domain object")
+        result = self._draft_graphql(draft_id, """
+            mutation UpdateDraftEntity($id: ID!, $input: [EditInput!]!) {
+                stixDomainObjectEdit(id: $id) {
+                    fieldPatch(input: $input) { id standard_id entity_type }
+                }
+            }
+        """, {"id": target["id"], "input": patch})
+        updated = (result.get("stixDomainObjectEdit") or {}).get("fieldPatch")
+        return {**self._result(updated, "update_draft_entity"), "draft_id": draft_id}
+
+    def remove_draft_entity(
+        self, draft_id: str, entity_id: str, dry_run: bool, confirm: bool,
+        kind: str = "entity",
+    ) -> dict:
+        draft_id = self._validate_id(draft_id)
+        entity_id = self._validate_id(entity_id)
+        field = {
+            "entity": "stixCoreObjectEdit",
+            "relationship": "stixCoreRelationshipEdit",
+            "sighting": "stixSightingRelationshipEdit",
+        }.get(kind)
+        if field is None:
+            raise ToolError("INVALID_ARGUMENT", "Unsupported draft object kind")
+        self._authorize(dry_run, confirm)
+        plan = {"draft_id": draft_id, "id": entity_id, "kind": kind}
+        if dry_run:
+            return {"status": "dry_run", **plan}
+        self._require_open_draft(draft_id)
+        result = self._draft_graphql(draft_id, f"""
+            mutation RemoveDraftChange($id: ID!) {{
+                {field}(id: $id) {{ removeFromDraft }}
+            }}
+        """, {"id": entity_id})
+        removed = (result.get(field) or {}).get("removeFromDraft")
+        if not removed:
+            raise ToolError("UNCONFIRMED", "OpenCTI did not confirm removal of the draft change")
+        return {**plan, "status": "removed", "removed_id": removed}
+
+    def add_entities_to_draft(
+        self, draft_id: str, entity_ids: list[str], container_id: str | None,
+        dry_run: bool, confirm: bool,
+    ) -> dict:
+        draft_id = self._validate_id(draft_id)
+        if not 1 <= len(entity_ids) <= self.policy.max_bulk:
+            raise ToolError("INVALID_ARGUMENT", f"Expected 1 to {self.policy.max_bulk} object IDs")
+        targets = list(dict.fromkeys(self._validate_id(value) for value in entity_ids))
+        if container_id is not None:
+            container_id = self._validate_id(container_id)
+        self._authorize(dry_run, confirm)
+        plan = {"draft_id": draft_id, "container_id": container_id, "entity_ids": targets}
+        if dry_run:
+            return {"status": "dry_run", **plan}
+        workspace = self._require_open_draft(draft_id)
+        container_id = container_id or workspace.get("entity_id")
+        if not container_id:
+            raise ToolError("CONTAINER_REQUIRED", "Provide a container ID for this standalone draft")
+        container = self._draft_graphql(draft_id, """
+            query DraftContainer($id: String!) { container(id: $id) { id } }
+        """, {"id": container_id}).get("container")
+        if not container:
+            raise ToolError("NOT_FOUND", "The requested container is unavailable in this draft")
+        if container["id"] in targets or container_id in targets:
+            raise ToolError("INVALID_ARGUMENT", "A container cannot include itself")
+        result = self._draft_graphql(draft_id, """
+            mutation AddDraftObjects($id: ID!, $input: StixRefRelationshipsAddInput!) {
+                stixCoreObjectEdit(id: $id) { relationsAdd(input: $input) { id } }
+            }
+        """, {"id": container["id"], "input": {"relationship_type": "object", "toIds": targets}})
+        updated = (result.get("stixCoreObjectEdit") or {}).get("relationsAdd")
+        if not updated or updated.get("id") != container["id"]:
+            raise ToolError("UNCONFIRMED", "OpenCTI did not confirm the container update")
+        return {**plan, "status": "staged", "container_id": container["id"]}
+
+    def _require_open_draft(self, draft_id: str) -> dict:
+        workspace = self._draft_graphql(draft_id, """
+            query CheckDraft($id: String!) {
+                draftWorkspace(id: $id) { id draft_status entity_id }
+            }
+        """, {"id": draft_id}).get("draftWorkspace") or {}
+        if workspace.get("id") != draft_id or workspace.get("draft_status") != "open":
+            raise ToolError("DRAFT_NOT_OPEN", "The requested draft is unavailable or closed")
+        return workspace
+
+    def _create_draft_object(self, draft_id: str, field: str, input_type: str, inputs: dict) -> dict:
+        self._require_open_draft(draft_id)
+        result = self._draft_graphql(draft_id, f"""
+            mutation CreateDraftObject($input: {input_type}!) {{
+                {field}(input: $input) {{ id standard_id entity_type }}
+            }}
+        """, {"input": {key: value for key, value in inputs.items() if value is not None}})
+        return {**self._result(result.get(field), field), "draft_id": draft_id}
 
     def _read_target(self, api, entity_id: str):
         fields = "id entity_type parent_types objectLabel { id }"
@@ -1104,7 +1274,10 @@ class WriteService:
         self._result(label, "create_label")
         return {**label, "status": "created"}
 
-    def set_entity_status(self, entity_id: str, status_id: str, dry_run: bool, confirm: bool) -> dict:
+    def set_entity_status(
+        self, entity_id: str, status_id: str, dry_run: bool, confirm: bool,
+        *, allowed_types: tuple[str, ...] | None = None,
+    ) -> dict:
         entity_id = self._validate_id(entity_id)
         status_id = self._validate_id(status_id)
         self._authorize(dry_run, confirm)
@@ -1113,6 +1286,8 @@ class WriteService:
 
         api = self.factory.create()
         target, kind = self._read_target(api, entity_id)
+        if allowed_types is not None and target["entity_type"] not in allowed_types:
+            raise ToolError("UNSUPPORTED_TYPE", "Target does not match the requested workflow object type")
         workflow = workflow_statuses(api, target["entity_type"])
         if not workflow["workflowEnabled"] or not any(
             status["id"] == status_id and not status.get("disabled")

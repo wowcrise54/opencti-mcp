@@ -72,6 +72,8 @@ def test_bulk_removal_reports_partial_confirmation():
 
 
 def test_lifecycle_tools_are_registered_and_preview_uses_mcp_defaults():
+    import asyncio
+
     from opencti_mcp.config import Settings
     from opencti_mcp.server import create_server
 
@@ -85,5 +87,5 @@ def test_lifecycle_tools_are_registered_and_preview_uses_mcp_defaults():
     } <= tools.keys()
     tool = tools["update_indicator"]
     args = tool.fn_metadata.arg_model.model_validate({"indicator_id": "obj-123", "score": 0})
-    result = tool.fn(**args.model_dump())
+    result = asyncio.run(tool.fn(**args.model_dump()))
     assert result["data"]["changes"] == {"x_opencti_score": 0}

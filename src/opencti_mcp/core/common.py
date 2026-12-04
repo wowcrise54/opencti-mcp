@@ -4,6 +4,8 @@ from time import monotonic
 from typing import Any, Callable
 from uuid import uuid4
 
+from opencti_mcp.core.exceptions import upstream_error
+
 log = logging.getLogger(__name__)
 
 class ToolError(Exception):
@@ -174,13 +176,14 @@ def execute(
             type(error).__name__,
         )
 
+        code, message = upstream_error(error)
         result = {
             "success": False,
             "data": None,
             "pagination": None,
             "error": {
-                "code": "OPENCTI_ERROR",
-                "message": "Ошибка обращения к OpenCTI",
+                "code": code,
+                "message": message,
             },
         }
 

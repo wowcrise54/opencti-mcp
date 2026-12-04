@@ -1,6 +1,7 @@
 """OpenCTI dictionaries and metadata exposed through MCP."""
 
 from opencti_mcp.core.common import ToolError, execute, text_arg, validate_page
+from opencti_mcp.infrastructure.cache import ReferenceCache
 from opencti_mcp.services.write import workflow_statuses
 
 
@@ -40,7 +41,9 @@ def catalog_page(items, search, limit, cursor, fields):
     }
 
 
-def register_metadata_tools(mcp, factory, service) -> None:
+def register_metadata_tools(mcp, factory, service, *, resources=None) -> None:
+    cache = ReferenceCache()
+
     def query(document, variables=None):
         return factory.create().query(document, variables or {})["data"]
 
@@ -77,7 +80,9 @@ def register_metadata_tools(mcp, factory, service) -> None:
     ) -> dict:
         """Find TLP and other markings allowed for this account. Use id values as marking_ids."""
         def operation():
-            result = query(f"query AllowedMarkings {{ me {{ allowed_marking {{ {MARKING_FIELDS} }} }} }}")
+            result = cache.get("allowed_markings", lambda: query(
+                f"query AllowedMarkings {{ me {{ allowed_marking {{ {MARKING_FIELDS} }} }} }}"
+            ))
             return catalog_page(
                 result["me"]["allowed_marking"] or [], search, limit, cursor,
                 ("definition", "definition_type", "id"),
@@ -110,7 +115,7 @@ def register_metadata_tools(mcp, factory, service) -> None:
                         metadata: subTypes(type: "Stix-Meta-Object") { edges { node { id label } } }
                     }
                 """
-                groups = query(document)
+                groups = cache.get("entity_types", lambda: query(document))
             else:
                 groups = query("""
                     query EntityTypes($parent: String!) {
@@ -126,13 +131,13 @@ def register_metadata_tools(mcp, factory, service) -> None:
         """Return OpenCTI attribute names, types, and required/multiple flags for an entity type."""
         def operation():
             kind = text_arg(entity_type, "entity_type", 100)
-            result = query("""
+            result = cache.get("entity_schema", lambda: query("""
                 query EntitySchema {
                     schemaAttributes {
                         type attributes { name label type mandatory mandatoryType multiple upsert }
                     }
                 }
-            """)
+            """))
             schema = next((item for item in result["schemaAttributes"] or [] if item["type"] == kind), None)
             if schema is None:
                 raise ToolError("NOT_FOUND", "OpenCTI returned no schema for this type")
@@ -226,3 +231,11 @@ def register_metadata_tools(mcp, factory, service) -> None:
         return execute(lambda: {"data": service.add_external_reference(
             entity_id, source_name, url, external_id, description, dry_run, confirm,
         )})
+
+    if resources is not None:
+        @resources.resource("opencti://catalog/markings", mime_type="application/json")
+        def markings() -> dict:
+            """List the first page of marking definitions allowed for this account."""
+            return list_marking_definitions(limit=100)
+
+        resources.resource("opencti://schema/{entity_type}", mime_type="application/json")(get_entity_schema)

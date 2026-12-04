@@ -79,3 +79,21 @@ class EnrichmentTests(unittest.TestCase):
                 self.run_tool(ip_only=True, domain_only=True)
         self.assertEqual(error.exception.code, 'INVALID_ARGUMENTS')
         self.assertEqual(call.call_count, 0)
+
+def test_draft_transport_retries_reads_but_never_mutations(monkeypatch):
+    from unittest.mock import Mock
+    from requests.exceptions import Timeout
+    import pytest
+    from opencti_mcp.infrastructure.graphql import draft_graphql
+
+    settings = SimpleNamespace(url="https://opencti.example", token="token", verify_tls=True, timeout=1)
+    response = Mock()
+    response.json.return_value = {"data": {"draftWorkspace": {"id": DRAFT}}}
+    post = Mock(side_effect=[Timeout(), response, Timeout()])
+    monkeypatch.setattr("requests.post", post)
+    assert draft_graphql(settings, DRAFT, "query Check { draftWorkspace { id } }", {})
+    with pytest.raises(Timeout):
+        draft_graphql(settings, DRAFT, "mutation Change { field }", {})
+    assert post.call_count == 3
+    assert post.call_args.kwargs["headers"]["opencti-draft-id"] == DRAFT
+    assert post.call_args.kwargs["allow_redirects"] is False

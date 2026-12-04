@@ -6,10 +6,10 @@ import json
 import xml.etree.ElementTree as ET
 from collections import Counter, defaultdict, deque
 from typing import Any, Literal
-from uuid import uuid4
 
 from opencti_mcp.core.common import ToolError, text_arg, unpack_page, validate_page
 from opencti_mcp.services.intelligence import parse_date
+from opencti_mcp.services.stix import export_stix_ids
 
 Direction = Literal["both", "incoming", "outgoing"]
 
@@ -794,25 +794,10 @@ class GraphService:
     def _export_stix(self, graph):
         client = self._factory.create()
         ids = list(dict.fromkeys(item["id"] for item in graph["nodes"] + graph["edges"]))
-        objects = {}
-        for start in range(0, len(ids), 10):
-            variables = {f"id{i}": value for i, value in enumerate(ids[start:start + 10])}
-            args = ", ".join(f"${key}: String!" for key in variables)
-            fields = "\n".join(f"""{key}: stixCoreObjectOrStixCoreRelationship(id: ${key}) {{
-                ... on StixCoreObject {{ toStix(version: stix_2_1) }}
-                ... on StixCoreRelationship {{ toStix(version: stix_2_1) }}
-            }}""" for key in variables)
-            result = _graphql_data(client.query(f"query GraphExport({args}) {{ {fields} }}", variables))
-            for key in variables:
-                raw = (result.get(key) or {}).get("toStix")
-                if not raw:
-                    raise ToolError("EXPORT_UNAVAILABLE", "OpenCTI did not return STIX for a graph object")
-                try:
-                    item = json.loads(raw)
-                    objects[item["id"]] = item
-                except (ValueError, KeyError, TypeError) as error:
-                    raise ToolError("UPSTREAM_BAD_RESPONSE", "Invalid STIX from OpenCTI") from error
-        return {"type": "bundle", "id": f"bundle--{uuid4()}", "objects": list(objects.values())}
+        bundle, missing = export_stix_ids(client, ids)
+        if missing:
+            raise ToolError("EXPORT_UNAVAILABLE", "OpenCTI did not return STIX for a graph object")
+        return bundle
 
 
 def _graphql_data(response):

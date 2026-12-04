@@ -4,32 +4,9 @@ from mcp.server import MCPServer
 
 from opencti_mcp.core.common import execute
 from opencti_mcp.services.write import WriteService
-from opencti_mcp.tools.read import IoCInput
 
 
 def register_write_tools(mcp: MCPServer, service: WriteService) -> None:
-    @mcp.tool()
-    def prepare_incident_ioc_draft(
-        title: str, source_reference: str, items: list[IoCInput], marking_ids: list[str],
-        dry_run: bool = True, confirm: bool = False,
-    ) -> dict:
-        """Preview IOC reuse and creation, or save a marked draft for review."""
-        return execute(lambda: {"data": service.prepare_incident_ioc_draft(
-            title, source_reference, [item.model_dump() for item in items], marking_ids,
-            dry_run, confirm,
-        )})
-
-
-    @mcp.tool()
-    def commit_draft(draft_id: str, dry_run: bool = True, confirm: bool = False) -> dict:
-        """Submit a draft for asynchronous validation and publication."""
-        return execute(lambda: {"data": service.commit_draft(draft_id, dry_run, confirm)})
-
-    @mcp.tool()
-    def discard_draft(draft_id: str, dry_run: bool = True, confirm: bool = False) -> dict:
-        """Delete a draft workspace and discard its changes."""
-        return execute(lambda: {"data": service.discard_draft(draft_id, dry_run, confirm)})
-
     @mcp.tool()
     def delete_entities(
         entity_ids: list[str], dry_run: bool = True, confirm: bool = False,
@@ -38,21 +15,6 @@ def register_write_tools(mcp: MCPServer, service: WriteService) -> None:
         return execute(lambda: {"data": service.delete_entities(entity_ids, dry_run, confirm)})
 
     mcp.tool(name="delete_entitites")(delete_entities)
-
-    @mcp.tool()
-    def enrich_draft_observables(
-        draft_id: str,
-        connector: str,
-        dry_run: bool = True,
-        confirm: bool = False,
-        ip_only: bool = False,
-        domain_only: bool = False,
-    ) -> dict:
-        """Preview or queue domain/IP enrichment in an open draft using one approved connector (exact name or ID). Never publishes the draft. Execution requires enabled writes, dry_run=false and confirm=true; a connector may send values to its provider. Pass ip_only or domain_only (mutually exclusive) to restrict enrichment to those observable types server-side."""
-        return execute(lambda: {"data": service.enrich_draft_observables(
-            draft_id=draft_id, connector=connector, dry_run=dry_run, confirm=confirm,
-            ip_only=ip_only, domain_only=domain_only,
-        )})
 
     @mcp.tool()
     def create_indicator(
