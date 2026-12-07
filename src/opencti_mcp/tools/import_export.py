@@ -1,3 +1,5 @@
+from typing import Literal
+
 from opencti_mcp.core.common import execute
 from opencti_mcp.core.types import StixExport, ToolResponse
 from opencti_mcp.services.stix import StixService
@@ -77,5 +79,4 @@ def register_import_export_tools(mcp, service: StixService, write: WriteService)
     ) -> ToolResponse[StixExport]:
         """Export a report or case with one page of directly referenced objects."""
         return execute(lambda: service.export_container(container_id, limit, cursor))
-from typing import Literal
 

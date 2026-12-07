@@ -96,9 +96,7 @@ class StixService:
             }),
             first=limit, after=cursor, withPagination=True, orderBy=ordering, orderMode="asc",
             customAttributes=f"id standard_id entity_type updated_at representative {{ main }} {extra_fields}",
-        ))
-        if page["has_next_page"] and (not page["next_cursor"] or page["next_cursor"] == cursor):
-            raise ToolError("INVALID_PAGINATION", "OpenCTI did not advance the delta cursor")
+        ), cursor)
         return {"data": {"items": rows, "section": section, "since": start, "until": end,
                          "next_since": None if page["has_next_page"] else end},
                 "pagination": page}
@@ -196,7 +194,7 @@ class StixService:
         relationships, page = unpack_page(api.stix_core_relationship.list(
             fromId=ids, toId=ids, first=relationship_limit, after=cursor, withPagination=True,
             customAttributes="id fromId toId",
-        ))
+        ), cursor)
         relationship_ids = [row["id"] for row in relationships]
         bundle, missing = export_stix_ids(api, list(dict.fromkeys(ids + relationship_ids)), generic_lookup=True)
         return {"data": {"bundle": bundle, "missing_ids": missing,

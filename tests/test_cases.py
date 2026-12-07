@@ -124,7 +124,11 @@ def test_case_task_creation_supplies_case_in_native_task_payload():
     client.task.create.return_value = {"id": "task"}
     service = CaseWriteService(WriteService(SimpleNamespace(create=lambda: client), WritePolicy(enabled=True)))
 
-    result = service.create_case_task("case", "Review evidence", "", ["marking"], None, False, True)
+    args = ("case", "Review evidence", "", ["marking"], None, False, True)
+    result = service.create_case_task(*args, idempotency_key="test-key")
+    assert service.create_case_task(*args, idempotency_key="test-key") == result
+    client.task.create.assert_called_once()
+    client.stix_domain_object.read.assert_called_once()
     assert result["task_id"] == "task"
     assert client.task.create.call_args.kwargs["objects"] == ["case"]
     client.query.assert_not_called()

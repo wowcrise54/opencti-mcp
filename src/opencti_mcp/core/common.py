@@ -70,7 +70,17 @@ def gte(key: str, value: str) -> dict:
         "mode": "or",
     }
 
-def unpack_page(raw: Any) -> tuple[list[dict], dict]:
+def normalize_page_info(info: dict, cursor: str | None = None) -> dict:
+    if not isinstance(info, dict) or not isinstance(info.get("hasNextPage"), bool):
+        raise ToolError("UPSTREAM_BAD_RESPONSE", "Invalid OpenCTI page metadata")
+    more = info["hasNextPage"]
+    next_cursor = info.get("endCursor") if more else None
+    if more and (not isinstance(next_cursor, str) or not next_cursor or next_cursor == cursor):
+        raise ToolError("INVALID_PAGINATION", "OpenCTI did not advance the result cursor")
+    return {"has_next_page": more, "next_cursor": next_cursor}
+
+
+def unpack_page(raw: Any, cursor: str | None = None) -> tuple[list[dict], dict]:
     if isinstance(raw, list):
         return raw, {
             "has_next_page": False,
@@ -86,15 +96,7 @@ def unpack_page(raw: Any) -> tuple[list[dict], dict]:
             "Неожиданный формат ответа OpenCTI",
         )
 
-    info = raw.get("pagination") or {}
-    more = bool(info.get("hasNextPage", False))
-
-    return raw["entities"], {
-        "has_next_page": more,
-        "next_cursor": (
-            info.get("endCursor") if more else None
-        ),
-    }
+    return raw["entities"], normalize_page_info(raw.get("pagination") or {"hasNextPage": False}, cursor)
 
 def summary(entity: dict) -> dict:
     def labels(key: str, field: str) -> list[str]:

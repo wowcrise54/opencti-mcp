@@ -24,7 +24,7 @@ class CaseService:
         items, pagination = unpack_page(handler.list(
             search=query, first=limit, after=cursor, withPagination=True,
             customAttributes=fields, **filters,
-        ))
+        ), cursor)
         return {"data": {"items": items}, "pagination": pagination}
 
     def search_incidents(self, search, limit, cursor):
@@ -124,11 +124,11 @@ class CaseService:
             fromOrToId=[incident["id"]],
             first=limit, after=cursor, withPagination=True,
             customAttributes="id relationship_type fromId toId description confidence",
-        ))
+        ), cursor)
         sightings, sighting_page = unpack_page(client.stix_sighting_relationship.list(
             fromOrToId=incident["id"], first=limit, after=sighting_cursor, withPagination=True,
             customAttributes="id fromId toId first_seen last_seen attribute_count x_opencti_negative",
-        ))
+        ), sighting_cursor)
         return {"data": {"incident": incident, "relationships": items, "sightings": sightings,
                          "sighting_pagination": sighting_page}, "pagination": pagination}
 
@@ -260,11 +260,15 @@ class CaseWriteService:
 
     def create_case_task(
         self, case_id, name, description, marking_ids, due_date, dry_run, confirm,
-        existing_task_id=None,
+        existing_task_id=None, idempotency_key=None,
     ):
         case_id = self.write._validate_id(case_id)
         if existing_task_id is not None:
             existing_task_id = self.write._validate_id(existing_task_id)
+            if idempotency_key is not None:
+                raise ToolError("INVALID_ARGUMENT", "Use idempotency_key only when creating a task")
+        if idempotency_key is not None:
+            idempotency_key = self.write._validate_text(idempotency_key, 128)
         name = self.write._validate_text(name)
         if len(name) < 2 or len(description) > 16000:
             raise ToolError("INVALID_ARGUMENT", "Expected a name of at least two characters and a description up to 16000")
@@ -276,9 +280,9 @@ class CaseWriteService:
         if dry_run:
             return {"status": "dry_run", **plan}
 
-        api = self.write.factory.create()
-        case = self._read_case(api, case_id)
         if existing_task_id:
+            api = self.write.factory.create()
+            case = self._read_case(api, case_id)
             task = api.task.read(id=existing_task_id, customAttributes="id")
             if not task:
                 raise ToolError("NOT_FOUND", "Existing task not found or inaccessible")
@@ -292,10 +296,18 @@ class CaseWriteService:
                 return {**plan, "status": "link_unconfirmed", "task_id": task["id"]}
             return {**plan, "status": "linked", "task_id": task["id"], "relationship_id": reference["id"]}
 
-        self.write._verify_markings(api, markings)
-        task = api.task.create(
-            name=name, description=description, objectMarking=markings,
-            due_date=plan["due_date"], objects=[case["id"]], update=False,
+        def create():
+            api = self.write.factory.create()
+            case = self._read_case(api, case_id)
+            self.write._verify_markings(api, markings)
+            task = api.task.create(
+                name=name, description=description, objectMarking=markings,
+                due_date=plan["due_date"], objects=[case["id"]], update=False,
+            )
+            self.write._result(task, "create_case_task")
+            return {**plan, "status": "linked", "task_id": task["id"]}
+
+        return self.write.idempotency.run(
+            "create_case_task", idempotency_key,
+            (case_id, name, description, tuple(sorted(markings)), plan["due_date"]), create,
         )
-        self.write._result(task, "create_case_task")
-        return {**plan, "status": "linked", "task_id": task["id"]}

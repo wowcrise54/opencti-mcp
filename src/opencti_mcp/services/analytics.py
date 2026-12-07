@@ -131,7 +131,7 @@ class AnalyticsService:
             orderBy="valid_until", orderMode="asc",
             customAttributes="id standard_id name pattern valid_until revoked",
         )
-        rows, page = unpack_page(raw)
+        rows, page = unpack_page(raw, cursor)
         return {"data": {"items": rows, "as_of": now}, "pagination": page}
 
     def _quality_page(self, types, limit, cursor):
@@ -143,7 +143,7 @@ class AnalyticsService:
             customAttributes="""id standard_id entity_type representative { main }
                 numberOfConnectedElement objectMarking { id } createdBy { id }
                 ... on Indicator { valid_until }""",
-        ))
+        ), cursor)
 
     def orphan_entities(self, types, limit, cursor):
         rows, page = self._quality_page(types, limit, cursor)

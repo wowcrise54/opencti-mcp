@@ -22,11 +22,12 @@ def register_case_tools(mcp, service: CaseService, mutations: CaseWriteService) 
     def create_case_task(
         case_id: str, name: str, marking_ids: list[str], description: str = "",
         due_date: str | None = None, dry_run: bool = True, confirm: bool = False,
-        existing_task_id: str | None = None,
+        existing_task_id: str | None = None, idempotency_key: str | None = None,
     ) -> dict:
         """Create and link a task, or retry a case link using an existing task ID."""
         return execute(lambda: {"data": mutations.create_case_task(
-            case_id, name, description, marking_ids, due_date, dry_run, confirm, existing_task_id,
+            case_id, name, description, marking_ids, due_date, dry_run, confirm,
+            existing_task_id, idempotency_key,
         )})
 
     @mcp.tool()
