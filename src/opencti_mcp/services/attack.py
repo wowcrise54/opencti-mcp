@@ -93,7 +93,7 @@ class AttackService:
             customAttributes=TECHNIQUE_FIELDS, first=limit, after=cursor,
             withPagination=True, getAll=False, **filters,
         )
-        items, page = unpack_page(raw)
+        items, page = unpack_page(raw, cursor)
         return [technique for item in items if (technique := _technique(item))], page
 
     def _relationships(self, kinds, limit, cursor=None, **filters):

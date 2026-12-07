@@ -106,7 +106,7 @@ class IoCService:
         items, page = unpack_page(handler.list(
             filters=filter_group(*filters), first=limit, after=cursor,
             withPagination=True, getAll=False,
-        ))
+        ), cursor)
         now = datetime.now(UTC)
         records = []
         for item in items:

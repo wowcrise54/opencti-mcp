@@ -7,7 +7,7 @@ import xml.etree.ElementTree as ET
 from collections import Counter, defaultdict, deque
 from typing import Any, Literal
 
-from opencti_mcp.core.common import ToolError, text_arg, unpack_page, validate_page
+from opencti_mcp.core.common import ToolError, normalize_page_info, text_arg, unpack_page, validate_page
 from opencti_mcp.services.intelligence import parse_date
 from opencti_mcp.services.stix import export_stix_ids
 
@@ -26,7 +26,7 @@ def list_core_relationships(factory, kinds, limit, cursor, fields, **filters):
         getAll=False,
         **filters,
     )
-    items, pagination = unpack_page(raw)
+    items, pagination = unpack_page(raw, cursor)
     edges = [
         edge for edge in items
         if edge.get("id") and (edge.get("from") or {}).get("id") and (edge.get("to") or {}).get("id")
@@ -236,14 +236,13 @@ class GraphService:
                 items.append(item)
 
         info = connection.get("pageInfo") or {}
+        normalized = normalize_page_info(info, cursor)
 
         return {
             "items": items,
             "pagination": {
-                "end_cursor": info.get("endCursor"),
-                "has_next_page": bool(
-                    info.get("hasNextPage")
-                ),
+                "end_cursor": normalized["next_cursor"],
+                "has_next_page": normalized["has_next_page"],
                 "global_count": info.get("globalCount"),
             },
         }
@@ -770,8 +769,7 @@ class GraphService:
             "data": {"container_id": container["id"],
                      "items": [edge["node"] for edge in connection["edges"]
                                if edge["node"]["id"] != container["id"]]},
-            "pagination": {"has_next_page": page["hasNextPage"],
-                           "next_cursor": page["endCursor"] if page["hasNextPage"] else None},
+            "pagination": normalize_page_info(page, cursor),
         }
 
     def export_threat_graph(self, entity_id, format="json", max_depth=2,

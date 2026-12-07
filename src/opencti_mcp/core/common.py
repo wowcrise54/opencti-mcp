@@ -75,7 +75,7 @@ def normalize_page_info(info: dict, cursor: str | None = None) -> dict:
         raise ToolError("UPSTREAM_BAD_RESPONSE", "Invalid OpenCTI page metadata")
     more = info["hasNextPage"]
     next_cursor = info.get("endCursor") if more else None
-    if more and (not isinstance(next_cursor, str) or not next_cursor or next_cursor == cursor):
+    if more and (not isinstance(next_cursor, str) or not next_cursor.strip() or next_cursor == cursor):
         raise ToolError("INVALID_PAGINATION", "OpenCTI did not advance the result cursor")
     return {"has_next_page": more, "next_cursor": next_cursor}
 

@@ -430,11 +430,13 @@ def register_draft_write_tools(mcp: MCPServer, service: WriteService) -> None:
         marking_ids: list[str], description: str = "", score: int = 50,
         confidence: int = 50, valid_from: str | None = None, valid_until: str | None = None,
         dry_run: bool = True, confirm: bool = False,
+        stix_version: str = "2.1",
+        pattern_type: str = "stix",
     ) -> dict:
         """Preview or create a STIX indicator in an open draft."""
         return execute(lambda: {"data": service.create_indicator(
             name, pattern, main_observable_type, marking_ids, description,
-            score, confidence, valid_from, valid_until, dry_run, confirm, draft_id=draft_id,
+            score, confidence, valid_from, valid_until, dry_run, confirm, draft_id=draft_id, stix_version=stix_version, pattern_type=pattern_type,
         )})
 
     @mcp.tool()

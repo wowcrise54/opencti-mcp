@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import ipaddress
 import logging
 import os
@@ -11,9 +12,10 @@ from urllib.parse import urlsplit
 from stix2patterns.validator import run_validator
 
 from opencti_mcp.core.common import ToolError, eq, filter_group, summary, unpack_page, validate_page
-from opencti_mcp.core.idempotency import IdempotencyStore
+from opencti_mcp.core.idempotency import IdempotencyStore, PersistentIdempotencyStore
 from opencti_mcp.infrastructure.client import OpenCTIClientFactory
 from opencti_mcp.infrastructure.graphql import draft_graphql
+from opencti_mcp.services.detection import validate_rule
 from opencti_mcp.services.intelligence import IntelligenceService
 
 logger = logging.getLogger(__name__)
@@ -73,23 +75,57 @@ class WriteService:
     ):
         self.factory = factory
         self.policy = policy or WritePolicy()
+        path = os.getenv("OPENCTI_MCP_IDEMPOTENCY_DB")
         self.idempotency = IdempotencyStore()
+        if path:
+            settings = factory.settings
+            namespace = hashlib.sha256(f"{settings.url}\0{settings.token}".encode()).hexdigest()
+            self.idempotency = PersistentIdempotencyStore(path, namespace)
 
     def commit_draft(self, draft_id: str, dry_run: bool, confirm: bool) -> dict:
         draft_id = self._validate_id(draft_id)
         self._authorize(dry_run, confirm)
         if dry_run:
             return {"status": "dry_run", "draft_id": draft_id}
-        result = self.factory.create().query(
-            """mutation CommitDraft($id: ID!) {
-                draftWorkspaceValidate(id: $id) { id status }
-            }""",
-            {"id": draft_id},
-        )
-        work = result["data"]["draftWorkspaceValidate"]
-        if not work or not work.get("id"):
-            raise ToolError("UNCONFIRMED", "OpenCTI did not return a validation job")
-        return {"status": "submitted", "draft_id": draft_id, "work": work}
+        api = self.factory.create()
+        state = api.query("""
+            query CheckPublication($id: String!) {
+                draftWorkspace(id: $id) {
+                    id draft_status processingCount
+                    objectsCount { totalCount reviewsCount relationshipsCount sightingsCount }
+                }
+                entities: draftWorkspaceEntities(draftId: $id, first: 1) { pageInfo { globalCount } }
+                relationships: draftWorkspaceRelationships(draftId: $id, first: 1) { pageInfo { globalCount } }
+                sightings: draftWorkspaceSightingRelationships(draftId: $id, first: 1) { pageInfo { globalCount } }
+            }
+        """, {"id": draft_id})["data"]
+        workspace = state["draftWorkspace"]
+        if not workspace or workspace.get("draft_status") != "open":
+            raise ToolError("DRAFT_NOT_OPEN", "The requested draft is unavailable or closed")
+        if workspace.get("processingCount") != 0:
+            raise ToolError("PROCESSING_PENDING", "Wait for draft processing to finish")
+        counts = workspace.get("objectsCount") or {}
+        if not counts.get("totalCount"):
+            raise ToolError("NO_CHANGES", "The draft has no changes to publish")
+        for section, key in (("entities", "reviewsCount"), ("relationships", "relationshipsCount"),
+                             ("sightings", "sightingsCount")):
+            visible = ((state.get(section) or {}).get("pageInfo") or {}).get("globalCount")
+            if type(visible) is not int or visible != counts.get(key):
+                raise ToolError("DRAFT_INCOMPLETE", f"Visible {section} do not match the draft change count")
+
+        def submit():
+            result = api.query(
+                """mutation CommitDraft($id: ID!) {
+                    draftWorkspaceValidate(id: $id) { id status }
+                }""",
+                {"id": workspace["id"]},
+            )
+            work = result["data"]["draftWorkspaceValidate"]
+            if not work or not work.get("id"):
+                raise ToolError("UNCONFIRMED", "OpenCTI did not return a validation job")
+            return {"status": "submitted", "draft_id": workspace["id"], "work": work}
+
+        return self.idempotency.run("commit_draft", workspace["id"], (), submit)
 
     def discard_draft(self, draft_id: str, dry_run: bool, confirm: bool) -> dict:
         draft_id = self._validate_id(draft_id)
@@ -553,6 +589,8 @@ class WriteService:
         confirm: bool = False,
         *,
         draft_id: str | None = None,
+        stix_version: str = "2.1",
+        pattern_type: str = "stix",
     ) -> dict:
         if draft_id is not None:
             draft_id = self._validate_id(draft_id)
@@ -568,26 +606,35 @@ class WriteService:
                 "Unsupported main observable type",
             )
 
-        errors = run_validator(pattern, stix_version="2.1")
-        if errors:
-            raise ToolError(
-                "INVALID_STIX_PATTERN",
-                str(errors[0])[:300],
-            )
+        pattern_type = self._validate_text(pattern_type, 64).lower()
+        if pattern_type not in {"stix", "sigma"}:
+            raise ToolError("UNSUPPORTED_TYPE", "Indicator creation supports STIX and Sigma patterns")
+        if pattern_type == "sigma":
+            if not validate_rule(pattern, "sigma")["data"]["valid"]:
+                raise ToolError("INVALID_SIGMA_PATTERN", "Invalid Sigma rule structure")
+        else:
+            if stix_version not in {"2.0", "2.1"}:
+                raise ToolError("INVALID_ARGUMENT", "Expected STIX pattern version 2.0 or 2.1")
+            errors = run_validator(pattern, stix_version=stix_version)
+            if errors:
+                raise ToolError(
+                    "INVALID_STIX_PATTERN",
+                    str(errors[0])[:300],
+                )
 
-        expected_type = (
-            "file" if main_observable_type == "StixFile"
-            else main_observable_type.lower()
-        )
-        if not re.search(
-            rf"(?<![\w-]){re.escape(expected_type)}\s*:",
-            pattern,
-            flags=re.IGNORECASE,
-        ):
-            raise ToolError(
-                "PATTERN_TYPE_MISMATCH",
-                "Pattern does not contain the selected observable type",
+            expected_type = (
+                "file" if main_observable_type == "StixFile"
+                else main_observable_type.lower()
             )
+            if not re.search(
+                rf"(?<![\w-]){re.escape(expected_type)}\s*:",
+                pattern,
+                flags=re.IGNORECASE,
+            ):
+                raise ToolError(
+                    "PATTERN_TYPE_MISMATCH",
+                    "Pattern does not contain the selected observable type",
+                )
 
         start = self._parse_datetime(valid_from)
         end = self._parse_datetime(valid_until)
@@ -607,14 +654,16 @@ class WriteService:
                 "main_observable_type": main_observable_type,
                 "marking_ids": marking_ids,
                 "validated": True,
+                "pattern_type": pattern_type,
+                "pattern_version": stix_version if pattern_type == "stix" else None,
                 **({"draft_id": draft_id} if draft_id is not None else {}),
             }
 
         inputs = dict(
             name=name,
             description=description,
-            pattern_type="stix",
-            pattern_version="2.1",
+            pattern_type=pattern_type,
+            pattern_version=stix_version if pattern_type == "stix" else None,
             pattern=pattern,
             x_opencti_main_observable_type=main_observable_type,
             x_opencti_score=score,
@@ -1101,12 +1150,15 @@ class WriteService:
                 raise ToolError("INVALID_FIELDS", "name and size are only supported on StixFile observables")
 
         if operation == "update_indicator" and normalized.keys() & {"pattern", "valid_until"}:
-            indicator = api.indicator.read(id=target["id"], customAttributes="id pattern_type valid_from")
+            indicator = api.indicator.read(id=target["id"], customAttributes="id pattern_type pattern_version valid_from")
             if not indicator:
                 raise ToolError("ENTITY_NOT_FOUND", "Indicator is missing or inaccessible")
             if "pattern" in normalized and (indicator.get("pattern_type") or "").lower() == "stix":
-                if run_validator(normalized["pattern"], stix_version="2.1"):
-                    raise ToolError("INVALID_STIX_PATTERN", "Invalid STIX 2.1 indicator pattern")
+                if run_validator(normalized["pattern"], stix_version=indicator.get("pattern_version") or "2.1"):
+                    raise ToolError("INVALID_STIX_PATTERN", "Invalid STIX indicator pattern")
+            if "pattern" in normalized and (indicator.get("pattern_type") or "").lower() == "sigma":
+                if not validate_rule(normalized["pattern"], "sigma")["data"]["valid"]:
+                    raise ToolError("INVALID_SIGMA_PATTERN", "Invalid Sigma rule structure")
             if "valid_until" in normalized and indicator.get("valid_from"):
                 if self._parse_datetime(normalized["valid_until"]) <= self._parse_datetime(indicator["valid_from"]):
                     raise ToolError("INVALID_DATE", "valid_until must be later than valid_from")
@@ -1203,7 +1255,7 @@ class WriteService:
         raw = api.stix_core_object.list(
             types=[source["entity_type"]], search=query, first=limit, after=cursor, withPagination=True,
         )
-        items, page = unpack_page(raw)
+        items, page = unpack_page(raw, cursor)
         return {"data": {"entity_id": source["id"], "items": [
             summary(item) for item in items if item["id"] != source["id"]
         ]}, "pagination": page}
@@ -1255,7 +1307,7 @@ class WriteService:
             customAttributes="""id event_type event_scope timestamp user { id name }
                 context_data { message commit changes { field previous new added removed } }""",
         )
-        items, page = unpack_page(raw)
+        items, page = unpack_page(raw, cursor)
         return {"data": {"entity_id": target["id"], "items": items}, "pagination": page}
 
     def create_label(self, value: str, color: str | None, dry_run: bool, confirm: bool) -> dict:

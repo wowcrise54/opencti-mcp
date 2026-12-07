@@ -123,3 +123,24 @@ def test_case_schema_validates_data_and_preserves_metadata(monkeypatch):
     payload = asyncio.run(server.call_tool("get_case", {"case_id": "case"})).structured_content
     assert payload["data"]["severity"] == "high"
     assert payload["data"]["status"]["template"]["name"] == "Open"
+
+def test_requested_stage_one_to_four_tools_are_registered(monkeypatch):
+    monkeypatch.setenv("OPENCTI_MCP_PROFILE", "full")
+    monkeypatch.delenv("OPENCTI_MCP_TOOL_GROUPS", raising=False)
+    server = create_server(Settings("https://opencti.example", "token"))
+    tools = {tool.name for tool in server._tool_manager.list_tools()}
+    expected = set("""
+        get_report get_report_objects get_report_iocs get_report_ttps create_report
+        update_report create_grouping search_groupings add_objects_to_container
+        remove_objects_from_container create_note get_entity_notes create_opinion
+        get_entity_opinions get_entity_files get_file_content
+        advanced_search_entities advanced_search_indicators search_by_external_id search_by_stix_id
+        search_by_alias bulk_get_entities search_relationships search_observables
+        search_vulnerabilities get_vulnerability_profile get_vulnerability_threat_actors
+        get_vulnerability_malware get_vulnerability_iocs get_vulnerability_ttps
+        get_vulnerability_mitigations get_vulnerability_priority get_recent_vulnerabilities
+        search_detection_rules get_detection_rule get_detection_rules_by_entity
+        export_detection_rules validate_detection_rule get_detection_coverage find_detection_gaps
+    """.split())
+    assert len(expected) == 40
+    assert expected <= tools

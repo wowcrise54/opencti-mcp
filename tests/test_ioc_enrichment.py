@@ -16,8 +16,9 @@ def setup_tools(evidence=None, sightings=(), enabled=False):
         "value": "192.0.2.45", "matched": False, "items": [], "indicators": [],
         "reports": [], "truncated": False,
     }}
+    intelligence.get_entity_sightings.side_effect = sightings if callable(sightings) else None
     intelligence.get_entity_sightings.return_value = {
-        "data": {"items": list(sightings)}, "pagination": {"has_next_page": False},
+        "data": {"items": [] if callable(sightings) else list(sightings)}, "pagination": {"has_next_page": False},
     }
     tools = {}
     mcp = SimpleNamespace(tool=lambda: lambda fn: tools.setdefault(fn.__name__, fn))
@@ -140,3 +141,19 @@ def test_lifecycle_and_decay_use_platform_data_without_fabricating_points():
     data = tools["get_indicator_decay_history"]("ind")["data"]
     assert data["history_available"] is False
     assert data["x_opencti_score"] == 23
+
+def test_ioc_verdict_reads_second_page_before_asserting_malicious():
+    def sightings(entity_id, since, until, limit, cursor):
+        return {
+            "data": {"items": [{"id": cursor or "first", "x_opencti_negative": cursor is not None}]},
+            "pagination": {"has_next_page": cursor is None, "next_cursor": "next" if cursor is None else None},
+        }
+
+    tools, _ = setup_tools({
+        "matched": True, "items": [],
+        "indicators": [{"id": "ind", "active": True, "confidence": 95}],
+        "reports": [], "truncated": False,
+    }, sightings=sightings)
+    result = tools["get_ioc_verdict"]("192.0.2.45", "IPv4-Addr")["data"]
+    assert result["reasons"] == ["conflicting_sightings"]
+    assert result["evidence_incomplete"] is False

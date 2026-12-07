@@ -1,6 +1,6 @@
 """OpenCTI dictionaries and metadata exposed through MCP."""
 
-from opencti_mcp.core.common import ToolError, execute, text_arg, validate_page
+from opencti_mcp.core.common import ToolError, execute, normalize_page_info, text_arg, validate_page
 from opencti_mcp.infrastructure.cache import ReferenceCache
 from opencti_mcp.services.write import workflow_statuses
 
@@ -10,13 +10,12 @@ REFERENCE_FIELDS = "id source_name url external_id description"
 MARKING_FIELDS = "id definition definition_type"
 
 
-def connection_page(connection: dict | None) -> dict:
+def connection_page(connection: dict | None, cursor: str | None = None) -> dict:
     connection = connection or {}
     page = connection.get("pageInfo") or {}
-    more = page.get("hasNextPage", False)
     return {
         "data": [edge["node"] for edge in connection.get("edges") or [] if edge and edge.get("node")],
-        "pagination": {"has_next_page": more, "next_cursor": page.get("endCursor") if more else None},
+        "pagination": normalize_page_info(page or {"hasNextPage": False}, cursor),
     }
 
 
@@ -67,7 +66,7 @@ def register_metadata_tools(mcp, factory, service, *, resources=None) -> None:
                 }}
             }}
         """, variables)
-        return connection_page(result[field])
+        return connection_page(result[field], cursor)
 
     @mcp.tool()
     def list_labels(search: str | None = None, limit: int = 50, cursor: str | None = None) -> dict:

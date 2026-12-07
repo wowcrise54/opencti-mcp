@@ -29,6 +29,8 @@ def register_write_tools(mcp: MCPServer, service: WriteService) -> None:
         valid_until: str | None = None,
         dry_run: bool = True,
         confirm: bool = False,
+        stix_version: str = "2.1",
+        pattern_type: str = "stix",
     ) -> dict:
         """Create an indicator with dry-run by default. Call list_marking_definitions for marking_ids."""
         return execute(lambda: {"data": service.create_indicator(
@@ -43,6 +45,7 @@ def register_write_tools(mcp: MCPServer, service: WriteService) -> None:
             valid_until=valid_until,
             dry_run=dry_run,
             confirm=confirm,
+            stix_version=stix_version, pattern_type=pattern_type,
         )})
 
     @mcp.tool()

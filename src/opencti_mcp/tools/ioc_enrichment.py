@@ -192,18 +192,30 @@ def register_ioc_enrichment_tools(mcp, factory, intelligence, write) -> None:
         sightings, errors = {}, []
         strong_positive = False
         for entity_id in ids[:20]:
-            result = execute(lambda: intelligence.get_entity_sightings(entity_id, None, None, 25, None))
-            if not result["success"]:
-                errors.append({"entity_id": entity_id, **result["error"]})
-                continue
-            truncated |= result["pagination"]["has_next_page"]
+            cursor = None
+            seen = set()
             indicator = indicators.get(entity_id)
-            for sighting in result["data"]["items"]:
-                sightings[sighting["id"]] = {**sighting, "entity_id": entity_id}
-                strong_positive |= bool(
-                    sighting.get("x_opencti_negative") is False and indicator and indicator["active"]
-                    and (indicator.get("confidence") or 0) >= 75
-                )
+            for _ in range(2):
+                result = execute(lambda: intelligence.get_entity_sightings(entity_id, None, None, 25, cursor))
+                if not result["success"]:
+                    errors.append({"entity_id": entity_id, **result["error"]})
+                    break
+                for sighting in result["data"]["items"]:
+                    sightings[sighting["id"]] = {**sighting, "entity_id": entity_id}
+                    strong_positive |= bool(
+                        sighting.get("x_opencti_negative") is False and indicator and indicator["active"]
+                        and (indicator.get("confidence") or 0) >= 75
+                    )
+                page = result["pagination"]
+                if not page["has_next_page"]:
+                    break
+                cursor = page.get("next_cursor")
+                if not cursor or cursor in seen:
+                    truncated = True
+                    break
+                seen.add(cursor)
+            else:
+                truncated = True
         positive = sum(item.get("x_opencti_negative") is False for item in sightings.values())
         negative = sum(item.get("x_opencti_negative") is True for item in sightings.values())
         active = any(item["active"] for item in indicators.values())

@@ -34,6 +34,17 @@ async def call(server, name, arguments, *, require_success=True):
 
 @pytest.mark.parametrize(("name", "arguments"), [
     ("get_platform_version", {}),
+    ("advanced_search_entities", {"query": "MCP smoke", "limit": 1}),
+    ("advanced_search_indicators", {"pattern_types": ["stix"], "limit": 1}),
+    ("search_by_external_id", {"external_id": "MCP-SMOKE-REFERENCE", "limit": 1}),
+    ("search_by_alias", {"alias": "MCP smoke", "limit": 1}),
+    ("search_relationships", {"limit": 1}),
+    ("search_observables", {"limit": 1}),
+    ("search_groupings", {"limit": 1}),
+    ("search_vulnerabilities", {"limit": 1}),
+    ("get_recent_vulnerabilities", {"limit": 1}),
+    ("search_detection_rules", {"limit": 1}),
+    ("export_detection_rules", {"limit": 1}),
     ("list_draft_workspaces", {"limit": 1}),
     ("search_incidents", {"limit": 1}),
     ("list_cases", {"limit": 1}),
@@ -84,5 +95,39 @@ def test_draft_create_replay_update_and_discard(monkeypatch):
             assert removed["data"]["draft_id"] == draft_id
         missing = await call(server, "get_draft_workspaces", read_arguments, require_success=False)
         assert not missing["success"] and missing["error"]["code"] == "NOT_FOUND"
+
+    asyncio.run(workflow())
+
+def test_report_reads_against_opencti(monkeypatch):
+    async def workflow():
+        server = live_server(monkeypatch)
+        search = await call(server, "search_reports", {"limit": 1})
+        reports = search["data"]["items"]
+        if not reports:
+            pytest.skip("Test instance needs at least one accessible report")
+        report_id = reports[0]["id"]
+        report = await call(server, "get_report", {"report_id": report_id})
+        assert report["data"]["id"] == report_id
+        for name in ("get_report_objects", "get_report_iocs", "get_report_ttps"):
+            await call(server, name, {"report_id": report_id, "limit": 1})
+        for name in ("get_entity_notes", "get_entity_opinions", "get_entity_files"):
+            await call(server, name, {"entity_id": report_id, "limit": 1})
+
+    asyncio.run(workflow())
+
+
+def test_vulnerability_reads_against_opencti(monkeypatch):
+    async def workflow():
+        server = live_server(monkeypatch)
+        results = await call(server, "search_vulnerabilities", {"limit": 1})
+        vulnerabilities = results["data"]["items"]
+        if not vulnerabilities:
+            pytest.skip("Test instance needs at least one accessible vulnerability")
+        vulnerability_id = vulnerabilities[0]["id"]
+        for name in ("get_vulnerability_profile", "get_vulnerability_priority"):
+            await call(server, name, {"vulnerability_id": vulnerability_id})
+        for category in ("threat_actors", "malware", "iocs", "ttps", "mitigations"):
+            await call(server, f"get_vulnerability_{category}",
+                       {"vulnerability_id": vulnerability_id, "limit": 1})
 
     asyncio.run(workflow())

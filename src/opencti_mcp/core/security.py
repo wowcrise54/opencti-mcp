@@ -12,7 +12,7 @@ _ACCESS = {"read": 0, "write": 1, "destructive": 2, "admin": 3, "full": 3}
 _DESTRUCTIVE = {
     "delete_entities", "delete_entitites", "delete_relationship", "discard_draft",
     "remove_draft_entity", "remove_label", "bulk_remove_labels", "merge_entities",
-    "revoke_indicator", "commit_draft", "mark_false_positive",
+    "revoke_indicator", "commit_draft", "mark_false_positive", "remove_objects_from_container",
 }
 _ADMIN = {
     "get_connector_status", "get_connector_works", "get_connector_statistics",
@@ -22,16 +22,15 @@ _ADMIN = {
 
 
 class ToolProfile:
-    def __init__(self, names):
+    def __init__(self, names, client_profile=None, concurrency=None):
         profile = os.getenv("OPENCTI_MCP_PROFILE", "full").strip().lower()
         if profile not in _ACCESS:
             raise ValueError(f"Unknown OPENCTI_MCP_PROFILE: {profile}")
         setting = os.getenv("OPENCTI_MCP_TOOL_GROUPS")
-        self.level = _ACCESS[profile]
-        concurrency = int(os.getenv("OPENCTI_MCP_MAX_CONCURRENT", "8"))
-        if not 1 <= concurrency <= 64:
-            raise ValueError("OPENCTI_MCP_MAX_CONCURRENT must be between 1 and 64")
-        self.concurrency = RequestConcurrency(concurrency)
+        if client_profile is not None and client_profile not in _ACCESS:
+            raise ValueError("Invalid MCP HTTP client profile")
+        self.level = min(_ACCESS[profile], _ACCESS[client_profile]) if client_profile else _ACCESS[profile]
+        self.concurrency = concurrency or RequestConcurrency.from_env()
         self.groups = names if setting is None else {value.strip() for value in setting.split(",") if value.strip()}
         unknown = self.groups - names
         if unknown:

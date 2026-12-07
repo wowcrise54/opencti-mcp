@@ -1,3 +1,8 @@
+import hashlib
+import json
+import sqlite3
+from contextlib import closing
+from time import time
 from copy import deepcopy
 from dataclasses import dataclass
 from threading import Lock
@@ -49,3 +54,48 @@ class IdempotencyStore:
         finally:
             with self.lock:
                 entry.expires = monotonic() + 3600
+
+class PersistentIdempotencyStore:
+    """Reserve each key transactionally before issuing an upstream mutation."""
+
+    def __init__(self, path, namespace):
+        self.path = path
+        self.namespace = namespace
+        with closing(sqlite3.connect(path)) as db:
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS idempotency (
+                    namespace TEXT NOT NULL, operation TEXT NOT NULL, key TEXT NOT NULL,
+                    fingerprint TEXT NOT NULL, result TEXT, expires REAL,
+                    PRIMARY KEY (namespace, operation, key)
+                )
+            """)
+
+    def run(self, operation, key, fingerprint, perform):
+        if key is None:
+            return perform()
+        identity = self.namespace, operation, key
+        digest = hashlib.sha256(json.dumps(fingerprint, sort_keys=True).encode()).hexdigest()
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            db.execute("DELETE FROM idempotency WHERE expires <= ?", (time(),))
+            existing = db.execute("""
+                SELECT fingerprint, result FROM idempotency
+                WHERE namespace = ? AND operation = ? AND key = ?
+            """, identity).fetchone()
+            if existing is not None:
+                if existing[0] != digest:
+                    raise ToolError("IDEMPOTENCY_CONFLICT", "The key was used with different arguments")
+                if existing[1] is not None:
+                    return json.loads(existing[1])
+                raise ToolError("MUTATION_UNCONFIRMED", "Check OpenCTI before attempting the operation again")
+            db.execute("""
+                INSERT INTO idempotency(namespace, operation, key, fingerprint) VALUES (?, ?, ?, ?)
+            """, (*identity, digest))
+
+        result = perform()
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("""
+                UPDATE idempotency SET result = ?, expires = ?
+                WHERE namespace = ? AND operation = ? AND key = ?
+            """, (json.dumps(result), time() + 3600, *identity))
+        return result

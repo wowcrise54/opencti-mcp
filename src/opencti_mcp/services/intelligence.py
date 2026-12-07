@@ -93,7 +93,7 @@ class IntelligenceService:
             getAll=False,
         )
 
-        items, page = unpack_page(raw)
+        items, page = unpack_page(raw, cursor)
 
         return {
             "data": {
@@ -202,7 +202,7 @@ class IntelligenceService:
             filters=filter_group(gte("published", published.isoformat())) if published else None,
             orderBy="published", orderMode="desc", customAttributes=REPORT_FIELDS,
             first=limit, after=cursor, withPagination=True,
-        ))
+        ), cursor)
         return {"data": {"items": items}, "pagination": page}
 
     def get_entity_sightings(self, entity_id, since, until, limit, cursor) -> dict:
@@ -219,7 +219,7 @@ class IntelligenceService:
             customAttributes="""id first_seen last_seen attribute_count x_opencti_negative description
                 to { ... on BasicObject { id entity_type representative { main } } }
                 createdBy { ... on Identity { id name } }""",
-        ))
+        ), cursor)
         return {"data": {"entity_id": entity_id, "items": items}, "pagination": page}
 
     def get_ioc_evidence(self, value: str, observable_type: str, *, include_jobs: bool = False) -> dict:
@@ -375,7 +375,7 @@ class IntelligenceService:
             getAll=False,
         )
 
-        items, page = unpack_page(raw)
+        items, page = unpack_page(raw, cursor)
 
         return {
             "data": {
@@ -425,7 +425,7 @@ class IntelligenceService:
             getAll=False,
         )
 
-        items, page = unpack_page(raw)
+        items, page = unpack_page(raw, cursor)
 
         return {
             "data": {
