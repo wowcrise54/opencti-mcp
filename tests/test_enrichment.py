@@ -8,6 +8,42 @@ from opencti_mcp.services.write import WritePolicy, WriteService
 DRAFT = '9bf06210-446c-4ef4-b727-25292da7a278'
 
 
+def test_create_observable_in_draft():
+    service = WriteService(SimpleNamespace(create=lambda: object()), WritePolicy(True))
+    with (
+        patch.object(service, "_verify_markings"),
+        patch.object(service, "_require_open_draft") as require_open,
+        patch.object(service, "_draft_graphql", return_value={"stixCyberObservableAdd": {"id": "obs-123"}}) as graphql,
+    ):
+        result = service.create_observable(
+            "StixFile", "a" * 64, ["mark-123"], score=20,
+            dry_run=False, confirm=True, draft_id=DRAFT,
+        )
+    require_open.assert_called_once_with(DRAFT)
+    assert result["draft_id"] == graphql.call_args.args[0] == DRAFT
+    inputs = graphql.call_args.args[2]
+    assert inputs["observable"]["hashes"] == [{"algorithm": "SHA-256", "hash": "a" * 64}]
+    assert inputs["score"] == 20
+
+
+def test_add_existing_label_in_draft():
+    service = WriteService(SimpleNamespace(create=lambda: object()), WritePolicy(True))
+    target = {"id": "obs-123", "parent_types": ["Stix-Cyber-Observable"],
+              "draftVersion": {"draft_operation": "create"}}
+    with (
+        patch.object(service, "_require_open_draft"),
+        patch.object(service, "_get_label", return_value={"id": "label-123"}),
+        patch.object(service, "_draft_graphql", side_effect=[
+            {"stixCoreObject": target},
+            {"stixCyberObservableEdit": {"relationAdd": {"id": "relation-123"}}},
+        ]) as graphql,
+    ):
+        result = service.add_label("obs-123", "min_obr", dry_run=False, confirm=True, draft_id=DRAFT)
+    assert result == {"id": "obs-123", "draft_id": DRAFT, "status": "applied"}
+    assert all(call.args[0] == DRAFT for call in graphql.call_args_list)
+    assert graphql.call_args.args[2]["input"] == {"toId": "label-123", "relationship_type": "object-label"}
+
+
 class EnrichmentTests(unittest.TestCase):
     def test_locked_draft_is_reported_from_graphql_http_error(self):
         response = SimpleNamespace(
@@ -33,7 +69,7 @@ class EnrichmentTests(unittest.TestCase):
             types = ['Domain-Name', 'IPv4-Addr', 'StixFile'] if after else ['Domain-Name']
             return {'draftWorkspace': {'id': DRAFT, 'draft_status': 'open'}, 'draftWorkspaceEntities': {
                 'pageInfo': {'hasNextPage': not after, 'endCursor': 'next'},
-                'edges': [{'node': {'id': kind, 'entity_type': kind, 'draftVersion': {'draft_operation': 'create'}}} for kind in types],
+                'edges': [{'node': {'id': kind, 'entity_type': kind, 'observableId': kind, 'draftVersion': {'draft_operation': 'create'}}} for kind in types],
             }}
         if 'enrichmentConnectors' in query:
             return {'enrichmentConnectors': [{'id': 'hygiene-123', 'name': 'Hygiene', 'active': True}] if variables['type'] == 'Domain-Name' else []}
@@ -66,6 +102,11 @@ class EnrichmentTests(unittest.TestCase):
             result = self.run_tool(domain_only=True)
         self.assertEqual([x['observable_id'] for x in result['items']], ['Domain-Name'])
         self.assertEqual(result['counts'], {'planned': 1, 'unsupported': 0, 'queued': 0, 'unconfirmed': 0})
+
+    def test_all_types_includes_files_with_unsupported_connector_status(self):
+        with patch.object(WriteService, '_draft_graphql', side_effect=lambda draft, q, v: self.response(q, v)):
+            result = self.run_tool(all_types=True)
+        self.assertIn(('StixFile', 'unsupported'), [(x['type'], x['status']) for x in result['items']])
 
     def test_ip_only_restricts_selected_types(self):
         with patch.object(WriteService, '_draft_graphql', side_effect=lambda draft, q, v: self.response(q, v)):

@@ -57,8 +57,9 @@ def register_write_tools(mcp: MCPServer, service: WriteService) -> None:
         score: int = 50,
         dry_run: bool = True,
         confirm: bool = False,
+        draft_id: str | None = None,
     ) -> dict:
-        """create observable in OpenCTI with dry-run by default."""
+        """Create an observable, optionally inside an open draft. Dry-run by default."""
         return execute(lambda: {"data": service.create_observable(
             observable_type=observable_type,
             value=value,
@@ -67,6 +68,7 @@ def register_write_tools(mcp: MCPServer, service: WriteService) -> None:
             score=score,
             dry_run=dry_run,
             confirm=confirm,
+            draft_id=draft_id,
         )})
 
     @mcp.tool()
@@ -99,14 +101,16 @@ def register_write_tools(mcp: MCPServer, service: WriteService) -> None:
         create_if_missing: bool = False,
         dry_run: bool = True,
         confirm: bool = False,
+        draft_id: str | None = None,
     ) -> dict:
-        """add label in OpenCTI with dry-run by default."""
+        """Add a label. Pass draft_id to attach an existing label to an object changed in that draft."""
         return execute(lambda: {"data": service.add_label(
             entity_id=entity_id,
             label_name=label_name,
             create_if_missing=create_if_missing,
             dry_run=dry_run,
             confirm=confirm,
+            draft_id=draft_id,
         )})
 
     @mcp.tool()

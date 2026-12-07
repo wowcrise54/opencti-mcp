@@ -168,11 +168,11 @@ class WriteService:
 
     def enrich_draft_observables(
         self, draft_id: str, connector: str, dry_run: bool = True, confirm: bool = False,
-        ip_only: bool = False, domain_only: bool = False,
+        ip_only: bool = False, domain_only: bool = False, all_types: bool = False,
     ) -> dict:
         self._authorize(dry_run, confirm)
-        if ip_only and domain_only:
-            raise ToolError("INVALID_ARGUMENTS", "ip_only and domain_only are mutually exclusive")
+        if sum((ip_only, domain_only, all_types)) > 1:
+            raise ToolError("INVALID_ARGUMENTS", "ip_only, domain_only and all_types are mutually exclusive")
         if domain_only:
             allowed = {"Domain-Name"}
         elif ip_only:
@@ -191,7 +191,7 @@ class WriteService:
                   draftWorkspaceEntities(draftId: $draft, first: 100, after: $after) {
                     pageInfo { hasNextPage endCursor }
                     edges { node { id entity_type draftVersion { draft_operation }
-                      ... on StixCyberObservable { observable_value }
+                      ... on StixCyberObservable { observableId: id observable_value }
                     } }
                   }
                 }
@@ -202,7 +202,7 @@ class WriteService:
             page = data["draftWorkspaceEntities"]
             for edge in page["edges"]:
                 node = edge["node"]
-                if (node["entity_type"] in allowed
+                if ((node.get("observableId") if all_types else node["entity_type"] in allowed)
                         and (node.get("draftVersion") or {}).get("draft_operation") not in {"delete", "delete_linked"}):
                     selected[node["id"]] = node
             if not page["pageInfo"]["hasNextPage"]:
@@ -366,20 +366,9 @@ class WriteService:
             for entry in plan:
                 entity_id = entry["existing_id"]
                 if entity_id is None:
-                    observable_type, value = entry["observable_type"], entry["value"]
-                    key = observable_type.replace("-", "")
-                    inputs = {"value": value}
-                    if observable_type == "StixFile":
-                        inputs = {"hashes": [{"algorithm": "SHA-256", "hash": value}]}
-                    data = self._draft_graphql(draft_id, f"""
-                        mutation DraftObservable($type: String!, $observable: {key}AddInput, $markings: [String]) {{
-                            stixCyberObservableAdd(type: $type, {key}: $observable,
-                                objectMarking: $markings, update: false, createIndicator: false) {{ id }}
-                        }}
-                    """, {"type": observable_type, "observable": inputs, "markings": marking_ids})
-                    entity_id = data["stixCyberObservableAdd"]["id"]
-                    if not entity_id:
-                        raise ToolError("UNCONFIRMED", "OpenCTI did not confirm observable creation")
+                    entity_id = self._create_draft_observable(
+                        draft_id, entry["observable_type"], entry["value"], marking_ids,
+                    )["id"]
                 entry["observable_id"] = entity_id
                 object_ids.append(entity_id)
 
@@ -692,6 +681,7 @@ class WriteService:
         score: int = 50,
         dry_run: bool = True,
         confirm: bool = False,
+        draft_id: str | None = None,
     ) -> dict:
         if observable_type not in OBSERVABLE_KEYS:
             raise ToolError(
@@ -702,6 +692,8 @@ class WriteService:
         value = self._validate_observable(observable_type, value)
         score = self._validate_score(score)
         marking_ids = self._validate_markings(marking_ids)
+        if draft_id is not None:
+            draft_id = self._validate_id(draft_id)
         self._authorize(dry_run, confirm)
 
         if dry_run:
@@ -711,12 +703,36 @@ class WriteService:
                 "observable_type": observable_type,
                 "value": value,
                 "marking_ids": marking_ids,
+                **({"draft_id": draft_id} if draft_id is not None else {}),
             }
 
         api = self.factory.create()
         self._verify_markings(api, marking_ids)
 
+        if draft_id is not None:
+            self._require_open_draft(draft_id)
+            return self._create_draft_observable(draft_id, observable_type, value, marking_ids, description, score)
         return self._create_observable(api, observable_type, value, marking_ids, description, score)
+
+    def _create_draft_observable(
+        self, draft_id: str, observable_type: str, value: str, marking_ids: list[str],
+        description: str | None = None, score: int | None = None,
+    ) -> dict:
+        key = observable_type.replace("-", "")
+        inputs = {"value": value}
+        if observable_type == "StixFile":
+            inputs = {"hashes": [{"algorithm": "SHA-256", "hash": value}]}
+        data = self._draft_graphql(draft_id, f"""
+            mutation DraftObservable($type: String!, $observable: {key}AddInput,
+                $markings: [String], $description: String, $score: Int) {{
+                stixCyberObservableAdd(type: $type, {key}: $observable,
+                    objectMarking: $markings, x_opencti_description: $description,
+                    x_opencti_score: $score, update: false, createIndicator: false)
+                {{ id standard_id entity_type }}
+            }}
+        """, {"type": observable_type, "observable": inputs, "markings": marking_ids,
+              "description": description, "score": score})
+        return {**self._result(data.get("stixCyberObservableAdd"), "create_observable"), "draft_id": draft_id}
 
     def _create_observable(
         self, api, observable_type: str, value: str, marking_ids: list[str],
@@ -1045,9 +1061,14 @@ class WriteService:
         create_if_missing: bool = False,
         dry_run: bool = True,
         confirm: bool = False,
+        draft_id: str | None = None,
     ) -> dict:
         entity_id = self._validate_id(entity_id)
         label_name = self._validate_text(label_name, 80)
+        if draft_id is not None:
+            draft_id = self._validate_id(draft_id)
+            if create_if_missing:
+                raise ToolError("INVALID_ARGUMENT", "Draft labeling requires an existing label")
         self._authorize(dry_run, confirm)
 
         if dry_run:
@@ -1056,9 +1077,13 @@ class WriteService:
                 "operation": "add_label",
                 "entity_id": entity_id,
                 "label_name": label_name,
+                **({"draft_id": draft_id} if draft_id is not None else {}),
             }
 
         api = self.factory.create()
+        if draft_id is not None:
+            self._require_open_draft(draft_id)
+            return self._add_draft_label(api, draft_id, entity_id, label_name)
         target, _ = self._read_target(api, entity_id)
         label = self._get_label(
             api, label_name, create_if_missing
@@ -1066,6 +1091,37 @@ class WriteService:
         return self._apply_label(
             api, entity_id, label["id"]
         )
+
+    def _add_draft_label(self, api, draft_id: str, entity_id: str, label_name: str) -> dict:
+        target = self._draft_graphql(draft_id, """
+            query DraftLabelTarget($id: String!) {
+                stixCoreObject(id: $id) {
+                    id parent_types objectLabel { id }
+                    draftVersion { draft_operation }
+                }
+            }
+        """, {"id": entity_id}).get("stixCoreObject") or {}
+        operation = (target.get("draftVersion") or {}).get("draft_operation")
+        if operation not in {"create", "update", "update_linked"}:
+            raise ToolError("NOT_IN_DRAFT", "The object has no editable change in this draft")
+        parents = target.get("parent_types") or []
+        if "Stix-Cyber-Observable" in parents:
+            edit = "stixCyberObservableEdit"
+        elif "Stix-Domain-Object" in parents:
+            edit = "stixDomainObjectEdit"
+        else:
+            raise ToolError("UNSUPPORTED_TYPE", "Draft labeling supports observables and domain objects")
+        label = self._get_label(api, label_name, False)
+        result = {"id": target["id"], "draft_id": draft_id}
+        if any(existing["id"] == label["id"] for existing in target.get("objectLabel") or []):
+            return {**result, "status": "already_exists"}
+        data = self._draft_graphql(draft_id, f"""
+            mutation DraftAddLabel($id: ID!, $input: StixRefRelationshipAddInput!) {{
+                {edit}(id: $id) {{ relationAdd(input: $input) {{ id }} }}
+            }}
+        """, {"id": target["id"], "input": {"toId": label["id"], "relationship_type": "object-label"}})
+        self._result((data.get(edit) or {}).get("relationAdd"), "add_label")
+        return {**result, "status": "applied"}
 
     def bulk_label_entities(
         self,
