@@ -108,6 +108,25 @@ class EnrichmentTests(unittest.TestCase):
             result = self.run_tool(all_types=True)
         self.assertIn(('StixFile', 'unsupported'), [(x['type'], x['status']) for x in result['items']])
 
+    def test_explicit_batch_queues_only_selected_draft_observables(self):
+        with patch.object(WriteService, '_draft_graphql', side_effect=lambda draft, q, v: self.response(q, v)) as call:
+            result = self.run_tool(
+                enabled=True, dry_run=False, confirm=True, all_types=True,
+                observable_ids=['Domain-Name', 'Domain-Name'],
+            )
+        self.assertEqual([x['work_id'] for x in result['items']], ['work-123'])
+        self.assertEqual(sum('mutation' in c.args[1] for c in call.call_args_list), 1)
+
+    def test_explicit_batch_rejects_unknown_ids_before_mutating(self):
+        with patch.object(WriteService, '_draft_graphql', side_effect=lambda draft, q, v: self.response(q, v)) as call:
+            with self.assertRaises(ToolError) as error:
+                self.run_tool(
+                    enabled=True, dry_run=False, confirm=True, all_types=True,
+                    observable_ids=['Domain-Name', 'not-in-draft'],
+                )
+        self.assertEqual(error.exception.code, 'DRAFT_OBSERVABLE_NOT_FOUND')
+        self.assertTrue(all('mutation' not in c.args[1] for c in call.call_args_list))
+
     def test_ip_only_restricts_selected_types(self):
         with patch.object(WriteService, '_draft_graphql', side_effect=lambda draft, q, v: self.response(q, v)):
             result = self.run_tool(ip_only=True)

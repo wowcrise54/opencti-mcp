@@ -169,6 +169,7 @@ class WriteService:
     def enrich_draft_observables(
         self, draft_id: str, connector: str, dry_run: bool = True, confirm: bool = False,
         ip_only: bool = False, domain_only: bool = False, all_types: bool = False,
+        observable_ids: list[str] | None = None,
     ) -> dict:
         self._authorize(dry_run, confirm)
         if sum((ip_only, domain_only, all_types)) > 1:
@@ -181,6 +182,13 @@ class WriteService:
             allowed = {"Domain-Name", "IPv4-Addr", "IPv6-Addr"}
         draft_id = self._validate_id(draft_id)
         connector = self._validate_text(connector)
+        requested = None
+        if observable_ids is not None:
+            if not observable_ids:
+                raise ToolError("INVALID_ARGUMENT", "Expected at least one observable ID")
+            requested = {self._validate_id(item) for item in observable_ids}
+            if len(requested) > self.policy.max_bulk:
+                raise ToolError("BULK_LIMIT", f"Expected at most {self.policy.max_bulk} observable IDs per batch")
         selected = {}
         cursor = None
         seen_cursors = set()
@@ -202,8 +210,11 @@ class WriteService:
             page = data["draftWorkspaceEntities"]
             for edge in page["edges"]:
                 node = edge["node"]
+                operation = (node.get("draftVersion") or {}).get("draft_operation")
+                if requested is not None and (node["id"] not in requested or not operation):
+                    continue
                 if ((node.get("observableId") if all_types else node["entity_type"] in allowed)
-                        and (node.get("draftVersion") or {}).get("draft_operation") not in {"delete", "delete_linked"}):
+                        and operation not in {"delete", "delete_linked"}):
                     selected[node["id"]] = node
             if not page["pageInfo"]["hasNextPage"]:
                 break
@@ -213,6 +224,9 @@ class WriteService:
             seen_cursors.add(cursor)
         else:
             raise ToolError("DRAFT_TOO_LARGE", "Draft exceeds the enrichment scan limit")
+
+        if requested is not None and requested - selected.keys():
+            raise ToolError("DRAFT_OBSERVABLE_NOT_FOUND", "Some requested IDs have no eligible change in the draft")
 
         by_type = {}
         for kind in sorted({node["entity_type"] for node in selected.values()}):
@@ -230,7 +244,7 @@ class WriteService:
                  for node in selected.values()]
         planned = sum(item["status"] == "planned" for item in items)
         if not dry_run and planned > self.policy.max_bulk:
-            raise ToolError("BULK_LIMIT", "Too many enrichment jobs for one call")
+            raise ToolError("BULK_LIMIT", f"Use batches of at most {self.policy.max_bulk} jobs with observable_ids")
         if not dry_run:
             for item in items:
                 if item["status"] != "planned":
@@ -253,6 +267,7 @@ class WriteService:
                     if isinstance(error, ToolError) and error.code == "DRAFT_LOCKED":
                         item["error_code"] = error.code
         return {"draft_id": draft_id, "connector": connector, "dry_run": dry_run,
+                "max_bulk": self.policy.max_bulk,
                 "counts": {state: sum(item["status"] == state for item in items)
                            for state in ("planned", "unsupported", "queued", "unconfirmed")}, "items": items}
 

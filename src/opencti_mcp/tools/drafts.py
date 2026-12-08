@@ -362,17 +362,25 @@ def register_draft_tools(mcp: MCPServer, factory) -> None:
                 raise ToolError("INVALID_ARGUMENT", "Expected 1 to 100 STIX standard IDs")
             ids = dict.fromkeys(text_arg(item, "standard_id", 200) for item in standard_ids)
             expected_label = text_arg(label, "label", 256) if label is not None else None
-            draft = get_draft_workspaces(draft_id)
-            if not draft["success"]:
-                raise ToolError(draft["error"]["code"], draft["error"]["message"])
-            if draft["data"]["draft_status"] != "validated":
-                raise ToolError("DRAFT_NOT_VALIDATED", "The draft is not validated")
             client = factory.create()
+            draft_id_value = text_arg(draft_id, "draft_id", 128)
+            draft = client.query(
+                "query PublicationStatus($id: String!) { draftWorkspace(id: $id) { id draft_status } }",
+                {"id": draft_id_value},
+            )["data"]["draftWorkspace"]
+            if draft is None:
+                raise ToolError("NOT_FOUND", "Draft workspace is unavailable")
+            if draft["draft_status"] != "validated":
+                raise ToolError("DRAFT_NOT_VALIDATED", "The draft is not validated")
             checks = []
             for standard_id in ids:
                 result = execute(lambda: {"data": client.query(
                     """query PublishedObject($id: String!) {
-                        stixCoreObject(id: $id) { id standard_id entity_type objectLabel { value } }
+                        stixCoreObject(id: $id) {
+                            id standard_id entity_type objectLabel { value }
+                            ... on StixCyberObservable { x_opencti_score }
+                            ... on Indicator { x_opencti_score }
+                        }
                     }""", {"id": standard_id},
                 )["data"]["stixCoreObject"]})
                 entity = result["data"]
@@ -387,7 +395,7 @@ def register_draft_tools(mcp: MCPServer, factory) -> None:
                                "verified": matched and label_matched is not False,
                                "error": result["error"]})
             verified = sum(item["verified"] for item in checks)
-            return {"data": {"draft_id": draft["data"]["id"], "items": checks,
+            return {"data": {"draft_id": draft["id"], "items": checks,
                              "verified_count": verified, "all_verified": verified == len(checks)}}
 
         return execute(operation)
@@ -500,9 +508,10 @@ def register_draft_write_tools(mcp: MCPServer, service: WriteService) -> None:
         ip_only: bool = False,
         domain_only: bool = False,
         all_types: bool = False,
+        observable_ids: list[str] | None = None,
     ) -> dict:
-        """Preview or queue enrichment in an open draft using one connector by exact name or ID. Defaults to domains and IPs. Select one of ip_only, domain_only or all_types. Reports unsupported types. Execution requires enabled writes, dry_run=false and confirm=true."""
+        """Preview or queue draft enrichment by exact connector name or ID. Defaults to domains and IPs. Select one of ip_only, domain_only or all_types. Use observable_ids for a batch of eligible draft objects. Reports unsupported types and max_bulk. Execution requires enabled writes, dry_run=false and confirm=true."""
         return execute(lambda: {"data": service.enrich_draft_observables(
             draft_id=draft_id, connector=connector, dry_run=dry_run, confirm=confirm,
-            ip_only=ip_only, domain_only=domain_only, all_types=all_types,
+            ip_only=ip_only, domain_only=domain_only, all_types=all_types, observable_ids=observable_ids,
         )})

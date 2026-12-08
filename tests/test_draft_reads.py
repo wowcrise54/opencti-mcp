@@ -59,12 +59,16 @@ def test_publication_matches_standard_ids_and_checks_label():
 
     def query(graphql, variables):
         if "draftWorkspace(" in graphql:
+            assert "objectsCount" not in graphql
             return {"data": {"draftWorkspace": {"id": "draft", "draft_status": "validated"}}}
-        item = {"id": "published-id", "standard_id": ids[0], "objectLabel": [{"value": "reviewed"}]}
+        assert "... on StixCyberObservable { x_opencti_score }" in graphql
+        item = {"id": "published-id", "standard_id": ids[0], "objectLabel": [{"value": "reviewed"}],
+                "x_opencti_score": 0}
         return {"data": {"stixCoreObject": item if variables["id"] == ids[0] else None}}
 
     result = draft_tools(query)["verify_draft_publication"]("draft", ids, "reviewed")
     assert result["data"]["verified_count"] == 1
+    assert result["data"]["items"][0]["entity"]["x_opencti_score"] == 0
     assert result["data"]["all_verified"] is False
 
 def test_draft_diff_compares_main_object_and_surfaces_version_operation():
