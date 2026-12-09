@@ -5,12 +5,15 @@ import json
 from typing import TYPE_CHECKING, Literal
 from uuid import uuid4
 
+from pydantic import Field
+
 if TYPE_CHECKING:
     from mcp.server import MCPServer
     from opencti_mcp.services.write import WriteService
 
 from opencti_mcp.core.common import ToolError, execute, text_arg, validate_page
 from opencti_mcp.core.pagination import relay_page
+from opencti_mcp.services.intelligence import IntelligenceService
 from opencti_mcp.tools.platform import read_work
 from opencti_mcp.tools.read import IoCInput
 
@@ -24,6 +27,11 @@ _OBJECT_DETAILS = """
     ... on Note { content created_at }
 """
 _DRAFT_DETAILS = _OBJECT_DETAILS + " draftVersion { draft_operation }"
+_RECONCILE_DETAILS = """
+    ... on StixCoreObject { objectLabel { value } objectMarking { definition } }
+    ... on StixCyberObservable { observable_value x_opencti_score }
+    ... on StixFile { hashes { algorithm hash } }
+"""
 _EXPORT_FIELDS = {
     "entities": "draftWorkspaceEntities",
     "relationships": "draftWorkspaceRelationships",
@@ -37,6 +45,41 @@ _MAIN_FIELDS = {
                   "fromId toId confidence description first_seen last_seen attribute_count x_opencti_negative"),
 }
 _OBJECT_ID_FIELDS = "id standard_id entity_type representative { main }"
+
+
+class ExpectedObservable(IoCInput):
+    standard_id: str | None = None
+    score: int | None = Field(default=None, ge=0, le=100)
+    markings: list[str] = Field(default_factory=list)
+
+
+class DraftDecision(ExpectedObservable):
+    decision: Literal["keep", "remove", "review"]
+
+
+class DraftStageItem(IoCInput):
+    description: str = Field(default="", max_length=4000)
+
+
+def _ioc_identity(item_type: str, value: str) -> tuple[str, str]:
+    from opencti_mcp.services.write import WriteService
+
+    return item_type, WriteService._validate_observable(item_type, value)
+
+
+def _object_matches(node: dict, identity: tuple[str, str]) -> bool:
+    kind, value = identity
+    if node.get("entity_type") != kind:
+        return False
+    if kind == "StixFile":
+        return any(
+            item.get("algorithm", "").upper() == "SHA-256" and item.get("hash", "").lower() == value
+            for item in node.get("hashes") or []
+        )
+    try:
+        return _ioc_identity(kind, node.get("observable_value") or "") == identity
+    except ToolError:
+        return False
 
 
 def _read_page(connection: dict | None, cursor: str | None = None) -> dict:
@@ -326,26 +369,38 @@ def register_draft_tools(mcp: MCPServer, factory) -> None:
     def get_draft_enrichment_summary(
         draft_id: str, work_ids: list[str] | None = None,
         limit: int = 25, cursor: str | None = None,
+        include_changes: bool = True, include_evidence: bool = False,
     ) -> dict:
-        """Read draft changes and check up to 100 enrichment work IDs independently."""
+        """Check up to 100 works. Skip draft pages for polling. Request raw work evidence for attribution."""
         def operation():
+            workspace = text_arg(draft_id, "draft_id", 128)
             if len(work_ids or []) > 100:
                 raise ToolError("INVALID_ARGUMENT", "Expected at most 100 work IDs")
             ids = dict.fromkeys(text_arg(work_id, "work_id", 512) for work_id in work_ids or [])
-            draft = get_draft_workspaces(draft_id)
-            if not draft["success"]:
-                raise ToolError(draft["error"]["code"], draft["error"]["message"])
-            changes = get_draft_entities(draft_id, limit=limit, cursor=cursor)
-            if not changes["success"]:
-                raise ToolError(changes["error"]["code"], changes["error"]["message"])
+            draft, changes = {"data": None}, {"data": None, "pagination": None}
+            if include_changes:
+                draft = get_draft_workspaces(workspace)
+                if not draft["success"]:
+                    raise ToolError(draft["error"]["code"], draft["error"]["message"])
+                changes = get_draft_entities(workspace, limit=limit, cursor=cursor)
+                if not changes["success"]:
+                    raise ToolError(changes["error"]["code"], changes["error"]["message"])
             jobs = []
             if ids:
                 client = factory.create()
                 for work_id in ids:
-                    result = execute(lambda: read_work(client, work_id))
-                    jobs.append({"work_id": work_id, "work": result["data"], "error": result["error"]})
+                    result = execute(lambda: read_work(client, work_id, include_evidence=include_evidence))
+                    work = result["data"] or {}
+                    status = work.get("status")
+                    if status == "complete" and work.get("errors"):
+                        status = "complete_with_errors"
+                    jobs.append({"work_id": work_id, "work": result["data"], "error": result["error"],
+                                 "status": status or "unconfirmed",
+                                 "draft_context_matches": (work["draft_context"] == workspace
+                                                           if work.get("draft_context") else None)})
             return {
-                "data": {"draft": draft["data"], "changes": changes["data"],
+                "data": {"draft_id": workspace, "draft": draft["data"], "changes": changes["data"],
+                         "counts": dict(Counter(job["status"] for job in jobs)),
                          "submitted_works": jobs, "work_ids_verified_against_draft": False},
                 "pagination": changes["pagination"],
             }
@@ -353,14 +408,117 @@ def register_draft_tools(mcp: MCPServer, factory) -> None:
         return execute(operation)
 
     @mcp.tool()
-    def verify_draft_publication(
-        draft_id: str, standard_ids: list[str], label: str | None = None,
+    def reconcile_ioc_draft(
+        draft_id: str, decisions: list[DraftDecision], excluded: list[IoCInput] | None = None,
+        accepted_change_ids: list[str] | None = None, label: str = "min_obr",
     ) -> dict:
-        """Check saved STIX core object IDs from a validated draft in main context."""
+        """Check exact IoC decisions, exclusions and explicitly reviewed connector changes."""
         def operation():
-            if not 1 <= len(standard_ids) <= 100:
-                raise ToolError("INVALID_ARGUMENT", "Expected 1 to 100 STIX standard IDs")
-            ids = dict.fromkeys(text_arg(item, "standard_id", 200) for item in standard_ids)
+            if not 1 <= len(decisions) <= 5000 or len(excluded or []) > 5000:
+                raise ToolError("INVALID_ARGUMENT", "Expected 1 to 5000 decisions and up to 5000 exclusions")
+            workspace = text_arg(draft_id, "draft_id", 128)
+            expected_label = text_arg(label, "label", 256)
+            policy = {_ioc_identity(d.observable_type, d.value): d for d in decisions}
+            if len(policy) != len(decisions):
+                raise ToolError("INVALID_ARGUMENT", "Duplicate decisions for one observable")
+            blocked = {_ioc_identity(d.observable_type, d.value) for d in excluded or []}
+            accepted = set(accepted_change_ids or [])
+            client = factory.create()
+            rows = []
+            for section, field in _EXPORT_FIELDS.items():
+                cursor, seen = None, set()
+                for _ in range(50):
+                    details = _RECONCILE_DETAILS if section == "entities" else ""
+                    details += "draftVersion { draft_operation }"
+                    response = client.query(
+                        f"""query ReconcileDraft($id: String!, $after: ID) {{
+                            {field}(draftId: $id, first: 100, after: $after) {{
+                                edges {{ node {{ id standard_id entity_type {details} }} }} {_PAGE}
+                            }}
+                        }}""", {"id": workspace, "after": cursor},
+                    )
+                    page = _read_page(response["data"][field], cursor)
+                    rows.extend(page["data"]["items"])
+                    if not page["pagination"]["has_next_page"]:
+                        break
+                    cursor = page["pagination"]["next_cursor"]
+                    if cursor in seen:
+                        raise ToolError("INVALID_PAGINATION", "Draft cursor repeated")
+                    seen.add(cursor)
+                else:
+                    raise ToolError("DRAFT_TOO_LARGE", "Draft section exceeds 5000 changes")
+
+            active, linked, unexpected, excluded_changes = {}, [], [], []
+            for row in rows:
+                kind = row.get("entity_type")
+                operation = (row.get("draftVersion") or {}).get("draft_operation")
+                change = {"id": row["id"], "standard_id": row.get("standard_id"),
+                          "type": kind, "operation": operation}
+                if operation == "update_linked":
+                    linked.append(change)
+                    continue
+                values = [row.get("observable_value")]
+                if kind == "StixFile":
+                    values = [item.get("hash") for item in row.get("hashes") or []
+                              if item.get("algorithm", "").upper() == "SHA-256"]
+                identities = set()
+                for value in filter(None, values):
+                    try:
+                        identities.add(_ioc_identity(kind, value))
+                    except ToolError:
+                        continue
+                if operation in {"create", "update"}:
+                    if identities & blocked:
+                        excluded_changes.append(change)
+                    for identity in identities & policy.keys():
+                        active.setdefault(identity, []).append(row)
+                    if identities & policy.keys():
+                        continue
+                if row["id"] not in accepted:
+                    unexpected.append(change)
+
+            checks = []
+            for (kind, value), expected in policy.items():
+                matches = active.get((kind, value), [])
+                if expected.decision == "review":
+                    status = "review"
+                elif expected.decision == "remove":
+                    status = "ok" if not matches else "still_active"
+                elif len(matches) != 1:
+                    status = "missing" if not matches else "ambiguous"
+                else:
+                    row = matches[0]
+                    labels = {item["value"] for item in row.get("objectLabel") or []}
+                    markings = {item["definition"] for item in row.get("objectMarking") or []}
+                    matches_expectations = (
+                        (kind, value) not in blocked
+                        and expected_label in labels
+                        and (expected.standard_id is None or row.get("standard_id") == expected.standard_id)
+                        and (expected.score is None or row.get("x_opencti_score") == expected.score)
+                        and set(expected.markings) <= markings
+                    )
+                    status = "ok" if matches_expectations else "mismatch"
+                checks.append({"type": kind, "value": value, "decision": expected.decision, "status": status,
+                               "active_ids": [row["id"] for row in matches]})
+            ready = not (excluded_changes or unexpected or any(row["id"] not in accepted for row in linked))
+            return {"data": {"draft_id": workspace, "ready": ready and all(c["status"] == "ok" for c in checks),
+                             "counts": dict(Counter(c["status"] for c in checks)), "items": checks,
+                             "excluded_changes": excluded_changes, "linked_changes": linked,
+                             "unexpected_changes": unexpected}}
+
+        return execute(operation)
+
+    @mcp.tool()
+    def verify_draft_publication(
+        draft_id: str, standard_ids: list[str] | None = None, label: str | None = None,
+        expected: list[ExpectedObservable] | None = None,
+    ) -> dict:
+        """Verify main-context presence and metadata after validation, with exact value fallback for expected IoCs."""
+        def operation():
+            if (standard_ids is None) == (expected is None) or not 1 <= len(standard_ids or expected or []) <= 100:
+                raise ToolError("INVALID_ARGUMENT", "Pass 1 to 100 standard_ids or expected observables")
+            ids = dict.fromkeys(text_arg(item, "standard_id", 200) for item in standard_ids or [])
+            candidates = [(item, _ioc_identity(item.observable_type, item.value)) for item in expected or []]
             expected_label = text_arg(label, "label", 256) if label is not None else None
             client = factory.create()
             draft_id_value = text_arg(draft_id, "draft_id", 128)
@@ -372,17 +530,23 @@ def register_draft_tools(mcp: MCPServer, factory) -> None:
                 raise ToolError("NOT_FOUND", "Draft workspace is unavailable")
             if draft["draft_status"] != "validated":
                 raise ToolError("DRAFT_NOT_VALIDATED", "The draft is not validated")
+            def read(identifier, typed=False):
+                details = """objectMarking { definition }
+                    ... on StixCyberObservable { observable_value }
+                    ... on StixFile { hashes { algorithm hash } }""" if typed else ""
+                return {"data": client.query(
+                    f"""query PublishedObject($id: String!) {{
+                        stixCoreObject(id: $id) {{
+                            id standard_id entity_type objectLabel {{ value }} {details}
+                            ... on StixCyberObservable {{ x_opencti_score }}
+                            ... on Indicator {{ x_opencti_score }}
+                        }}
+                    }}""", {"id": identifier},
+                )["data"]["stixCoreObject"]}
+
             checks = []
             for standard_id in ids:
-                result = execute(lambda: {"data": client.query(
-                    """query PublishedObject($id: String!) {
-                        stixCoreObject(id: $id) {
-                            id standard_id entity_type objectLabel { value }
-                            ... on StixCyberObservable { x_opencti_score }
-                            ... on Indicator { x_opencti_score }
-                        }
-                    }""", {"id": standard_id},
-                )["data"]["stixCoreObject"]})
+                result = execute(lambda: read(standard_id))
                 entity = result["data"]
                 matched = entity is not None and entity["standard_id"] == standard_id
                 label_matched = None
@@ -394,14 +558,77 @@ def register_draft_tools(mcp: MCPServer, factory) -> None:
                                "matched": matched, "label_matched": label_matched,
                                "verified": matched and label_matched is not False,
                                "error": result["error"]})
+
+            intelligence = IntelligenceService(factory)
+            for item, identity in candidates:
+                kind, value = identity
+                standard_id = text_arg(item.standard_id, "standard_id", 200) if item.standard_id is not None else None
+
+                def resolve():
+                    if standard_id:
+                        node = read(standard_id, typed=True)["data"]
+                        if node and _object_matches(node, identity):
+                            return {"data": node}
+                    found = intelligence._find_observable(client, value, kind)
+                    if found["has_more_matches"] or len(found["items"]) > 1:
+                        raise ToolError("AMBIGUOUS_IOC", "More than one observable matches")
+                    if not found["items"]:
+                        return {"data": None}
+                    node = read(found["items"][0]["id"], typed=True)["data"]
+                    if not node or not _object_matches(node, identity):
+                        raise ToolError("UNCONFIRMED", "The exact lookup result could not be verified")
+                    return {"data": node}
+
+                result = execute(resolve)
+                node = result["data"]
+                labels = [r["value"] for r in (node or {}).get("objectLabel") or []]
+                markings = [r["definition"] for r in (node or {}).get("objectMarking") or []]
+                score = (node or {}).get("x_opencti_score")
+                label_matched = None if node is None or expected_label is None else expected_label in labels
+                score_matched = None if node is None or item.score is None else score == item.score
+                markings_matched = None if node is None or not item.markings else set(item.markings) <= set(markings)
+                verified = node is not None and False not in (label_matched, score_matched, markings_matched)
+                id_changed = bool(node and standard_id and node["standard_id"] != standard_id)
+                if result["error"]:
+                    resolution = "ambiguous" if result["error"]["code"] == "AMBIGUOUS_IOC" else "unresolved"
+                elif not node:
+                    resolution = "missing"
+                else:
+                    resolution = "changed_id" if id_changed else "matched"
+                checks.append({"type": kind, "value": value, "standard_id": standard_id, "matched": node is not None,
+                               "main_id": (node or {}).get("id"), "main_standard_id": (node or {}).get("standard_id"),
+                               "id_changed": id_changed, "resolution": resolution,
+                               "labels": labels, "markings": markings, "score": score, "label_matched": label_matched,
+                               "score_matched": score_matched, "markings_matched": markings_matched,
+                               "verified": verified, "error": result["error"]})
             verified = sum(item["verified"] for item in checks)
-            return {"data": {"draft_id": draft["id"], "items": checks,
-                             "verified_count": verified, "all_verified": verified == len(checks)}}
+            totals = {"verified_count": verified, "all_verified": verified == len(checks)}
+            if expected is not None:
+                totals.update(
+                    present_count=sum(row["matched"] for row in checks),
+                    id_changed_count=sum(row["id_changed"] for row in checks),
+                    missing_count=sum(not row["matched"] and row["error"] is None for row in checks),
+                    unresolved_count=sum(row["error"] is not None for row in checks),
+                    label_matched_count=sum(row["label_matched"] is True for row in checks),
+                    score_matched_count=sum(row["score_matched"] is True for row in checks),
+                    markings_matched_count=sum(row["markings_matched"] is True for row in checks),
+                )
+            return {"data": {"draft_id": draft["id"], "items": checks, **totals}}
 
         return execute(operation)
 
 
 def register_draft_write_tools(mcp: MCPServer, service: WriteService) -> None:
+    @mcp.tool()
+    def stage_draft_observables(
+        draft_id: str, items: list[DraftStageItem], marking_ids: list[str], idempotency_key: str,
+        dry_run: bool = True, confirm: bool = False,
+    ) -> dict:
+        """Preview or stage one batch in an existing draft with per-item outcomes and replay protection."""
+        return execute(lambda: {"data": service.stage_draft_observables(
+            draft_id, [item.model_dump() for item in items], marking_ids, idempotency_key, dry_run, confirm,
+        )})
+
     @mcp.tool()
     def add_entities_to_draft(
         draft_id: str, entity_ids: list[str], container_id: str | None = None,

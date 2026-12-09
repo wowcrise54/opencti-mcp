@@ -71,6 +71,109 @@ def test_publication_matches_standard_ids_and_checks_label():
     assert result["data"]["items"][0]["entity"]["x_opencti_score"] == 0
     assert result["data"]["all_verified"] is False
 
+
+def test_reconcile_separates_excluded_connector_creation_from_link_residual():
+    from opencti_mcp.tools.drafts import DraftDecision
+
+    def query(graphql, variables):
+        assert variables["after"] is None
+        rows = [
+            {"id": "keep", "entity_type": "Domain-Name", "observable_value": "keep.test",
+             "objectLabel": [{"value": "min_obr"}], "draftVersion": {"draft_operation": "update"}},
+            {"id": "excluded", "entity_type": "Domain-Name", "observable_value": "excluded.test",
+             "draftVersion": {"draft_operation": "create"}},
+            {"id": "linked", "entity_type": "Domain-Name", "observable_value": "removed.test",
+             "draftVersion": {"draft_operation": "update_linked"}},
+        ] if "draftWorkspaceEntities" in graphql else []
+        key = graphql.split(" {")[1].split("(")[0].strip()
+        return {"data": {key: {"edges": [{"node": r} for r in rows],
+                             "pageInfo": {"hasNextPage": False}}}}
+
+    result = draft_tools(query)["reconcile_ioc_draft"](
+        "draft", [DraftDecision(type="Domain-Name", value="keep.test", decision="keep"),
+                  DraftDecision(type="Domain-Name", value="removed.test", decision="remove")],
+        excluded=[DraftDecision(type="Domain-Name", value="excluded.test", decision="remove")],
+    )["data"]
+    assert result["ready"] is False
+    assert result["excluded_changes"][0]["id"] == "excluded"
+    assert result["linked_changes"][0]["id"] == "linked"
+
+
+def test_publication_recovers_file_by_exact_hash_and_checks_current_metadata():
+    from opencti_mcp.tools.drafts import ExpectedObservable
+
+    def query(graphql, variables):
+        if "draftWorkspace(" in graphql:
+            return {"data": {"draftWorkspace": {"id": "draft", "draft_status": "validated"}}}
+        item = {"id": "main", "standard_id": "file--main", "entity_type": "StixFile",
+                "hashes": [{"algorithm": "SHA-256", "hash": "a" * 64}],
+                "objectLabel": [{"value": "min_obr"}],
+                "objectMarking": [{"definition": "TLP:CLEAR"}], "x_opencti_score": 0}
+        return {"data": {"stixCoreObject": item if variables["id"] == "main" else None}}
+
+    from unittest.mock import patch
+    with patch("opencti_mcp.tools.drafts.IntelligenceService._find_observable", return_value={
+        "items": [{"id": "main"}], "has_more_matches": False,
+    }):
+        result = draft_tools(query)["verify_draft_publication"]("draft", expected=[
+            ExpectedObservable(type="StixFile", value="a" * 64, standard_id="file--draft",
+                               score=0, markings=["TLP:AMBER"]),
+        ], label="min_obr")["data"]
+    item = result["items"][0]
+    assert item["matched"] and item["id_changed"] and item["score_matched"]
+    assert not item["markings_matched"] and not item["verified"]
+
+
+def test_work_only_poll_does_not_depend_on_draft_entities_query():
+    def query(graphql, variables):
+        assert "work(id:" in graphql
+        return {"data": {"work": {"id": variables["id"], "status": "complete"}}}
+
+    result = draft_tools(query)["get_draft_enrichment_summary"](
+        "draft", ["work"], include_changes=False,
+    )
+    assert result["data"]["counts"] == {"complete": 1}
+    assert result["data"]["changes"] is None
+
+
+def test_publication_216_objects_distinguishes_changed_ids_and_tlp_mismatches():
+    from unittest.mock import patch
+    from opencti_mcp.tools.drafts import ExpectedObservable
+
+    objects = {}
+    expected = []
+    for index in range(216):
+        kind = "StixFile" if index < 93 else "Domain-Name"
+        value = f"{index:064x}" if kind == "StixFile" else f"host-{index}.test"
+        previous_id = f"object--{index}"
+        current_id = f"main--{index}" if index < 68 else previous_id
+        expected.append(ExpectedObservable(type=kind, value=value, standard_id=previous_id,
+                                           score=0, markings=["TLP:AMBER"]))
+        objects[current_id] = {"id": current_id, "standard_id": current_id, "entity_type": kind,
+                               "hashes": [{"algorithm": "SHA-256", "hash": value}],
+                               "observable_value": value, "objectLabel": [{"value": "min_obr"}],
+                               "x_opencti_score": 0, "objectMarking": [
+                                   {"definition": "TLP:CLEAR" if index < 21 else "TLP:AMBER"},
+                               ]}
+
+    def query(graphql, variables):
+        if "draftWorkspace(" in graphql:
+            return {"data": {"draftWorkspace": {"id": "draft", "draft_status": "validated"}}}
+        return {"data": {"stixCoreObject": objects.get(variables["id"])}}
+
+    def lookup(_, value, kind):
+        assert kind == "StixFile"
+        return {"items": [{"id": f"main--{int(value, 16)}"}], "has_more_matches": False}
+
+    verify = draft_tools(query)["verify_draft_publication"]
+    with patch("opencti_mcp.tools.drafts.IntelligenceService._find_observable", side_effect=lookup):
+        batches = [verify("draft", expected=expected[i:i+100], label="min_obr")["data"]
+                   for i in range(0, 216, 100)]
+    assert sum(batch["present_count"] for batch in batches) == 216
+    assert sum(batch["id_changed_count"] for batch in batches) == 68
+    assert sum(batch["markings_matched_count"] for batch in batches) == 195
+    assert sum(batch["verified_count"] for batch in batches) == 195
+
 def test_draft_diff_compares_main_object_and_surfaces_version_operation():
     def query(graphql, variables):
         if "draftWorkspaceEntities" in graphql:

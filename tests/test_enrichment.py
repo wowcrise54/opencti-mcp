@@ -8,6 +8,27 @@ from opencti_mcp.services.write import WritePolicy, WriteService
 DRAFT = '9bf06210-446c-4ef4-b727-25292da7a278'
 
 
+def test_batch_staging_stops_on_unknown_write_and_does_not_replay():
+    service = WriteService(SimpleNamespace(create=lambda: object()), WritePolicy(True))
+    items = [{"observable_type": "Domain-Name", "value": name}
+             for name in ("one.test", "two.test", "three.test")]
+    with (
+        patch.object(service, "_verify_markings"),
+        patch.object(service, "_require_open_draft"),
+        patch.object(service, "_draft_graphql", return_value={"draftWorkspaceEntities": {
+            "edges": [], "pageInfo": {"hasNextPage": False},
+        }}),
+        patch.object(service, "_create_draft_observable", side_effect=[
+            {"id": "one", "status": "submitted"}, TimeoutError(),
+        ]) as create,
+    ):
+        args = (DRAFT, items, ["marking"], "batch-01", False, True)
+        first = service.stage_draft_observables(*args)
+        assert service.stage_draft_observables(*args) == first
+        assert create.call_count == 2
+    assert [row["status"] for row in first["items"]] == ["submitted", "unconfirmed", "not_attempted"]
+
+
 def test_create_observable_in_draft():
     service = WriteService(SimpleNamespace(create=lambda: object()), WritePolicy(True))
     with (

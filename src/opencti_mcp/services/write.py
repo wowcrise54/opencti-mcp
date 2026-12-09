@@ -5,6 +5,7 @@ import ipaddress
 import logging
 import os
 import re
+from collections import Counter
 from dataclasses import dataclass
 from datetime import datetime
 from urllib.parse import urlsplit
@@ -728,6 +729,98 @@ class WriteService:
             self._require_open_draft(draft_id)
             return self._create_draft_observable(draft_id, observable_type, value, marking_ids, description, score)
         return self._create_observable(api, observable_type, value, marking_ids, description, score)
+
+    def stage_draft_observables(
+        self, draft_id: str, items: list[dict], marking_ids: list[str], idempotency_key: str,
+        dry_run: bool = True, confirm: bool = False,
+    ) -> dict:
+        self._authorize(dry_run, confirm)
+        if not 1 <= len(items) <= self.policy.max_bulk:
+            raise ToolError("BULK_LIMIT", f"Expected 1 to {self.policy.max_bulk} observables")
+        draft_id = self._validate_id(draft_id)
+        markings = self._validate_markings(marking_ids)
+        key = self._validate_text(idempotency_key, 128)
+        plan = {}
+        for item in items:
+            kind = item["observable_type"]
+            value = self._validate_observable(kind, item["value"])
+            description = item.get("description", "").strip()
+            if len(description) > 4000:
+                raise ToolError("INVALID_ARGUMENT", "Expected descriptions of at most 4000 characters")
+            if (kind, value) in plan:
+                raise ToolError("INVALID_ARGUMENT", "Duplicate normalized observables in the batch")
+            plan[kind, value] = description
+
+        def stage():
+            self._require_open_draft(draft_id)
+            self._verify_markings(self.factory.create(), markings)
+            existing = {}
+            cursor, seen = None, set()
+            for _ in range(50):
+                page = self._draft_graphql(draft_id, """
+                    query StagedObservables($id: String!, $after: ID) {
+                        draftWorkspaceEntities(draftId: $id, first: 100, after: $after) {
+                            edges { node {
+                                id standard_id entity_type draftVersion { draft_operation }
+                                ... on StixCyberObservable { observable_value }
+                                ... on StixFile { hashes { algorithm hash } }
+                            } }
+                            pageInfo { hasNextPage endCursor }
+                        }
+                    }
+                """, {"id": draft_id, "after": cursor})["draftWorkspaceEntities"]
+                for edge in page["edges"]:
+                    row = edge["node"]
+                    kind = row["entity_type"]
+                    values = [row.get("observable_value")]
+                    if kind == "StixFile":
+                        values = [h["hash"] for h in row.get("hashes") or []
+                                  if h.get("algorithm", "").upper() == "SHA-256"]
+                    for value in filter(None, values):
+                        try:
+                            identity = kind, self._validate_observable(kind, value)
+                        except ToolError:
+                            continue
+                        if identity in plan:
+                            existing.setdefault(identity, []).append(row)
+                if not page["pageInfo"]["hasNextPage"]:
+                    break
+                cursor = page["pageInfo"]["endCursor"]
+                if not cursor or cursor in seen:
+                    raise ToolError("INVALID_PAGINATION", "Draft cursor failed to advance")
+                seen.add(cursor)
+            else:
+                raise ToolError("DRAFT_TOO_LARGE", "Draft exceeds the 5000-entity scan limit")
+
+            outcomes = []
+            halted = False
+            for (kind, value), description in plan.items():
+                item = {"type": kind, "value": value}
+                matches = existing.get((kind, value), [])
+                if matches:
+                    node = matches[0]
+                    operation = (node.get("draftVersion") or {}).get("draft_operation")
+                    status = "already_staged" if len(matches) == 1 and operation in {"create", "update"} else "conflict"
+                    item.update(status=status, id=node["id"], standard_id=node.get("standard_id"))
+                elif dry_run or halted:
+                    item["status"] = "planned" if dry_run else "not_attempted"
+                else:
+                    try:
+                        item.update(self._create_draft_observable(draft_id, kind, value, markings, description, 0))
+                    except Exception as error:
+                        logger.warning("Draft staging write unconfirmed: %s", type(error).__name__)
+                        item["status"] = "unconfirmed"
+                        if isinstance(error, ToolError):
+                            item["error_code"] = error.code
+                        halted = True
+                outcomes.append(item)
+            return {"draft_id": draft_id, "dry_run": dry_run, "max_bulk": self.policy.max_bulk,
+                    "counts": dict(Counter(item["status"] for item in outcomes)), "items": outcomes}
+
+        if dry_run:
+            return stage()
+        return self.idempotency.run("stage_draft_observables", key,
+                                    (draft_id, tuple(markings), tuple(plan.items())), stage)
 
     def _create_draft_observable(
         self, draft_id: str, observable_type: str, value: str, marking_ids: list[str],

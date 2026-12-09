@@ -16,11 +16,12 @@ _CONNECTOR_FIELDS = """id name active connector_type connector_scope updated_at 
     connector_queue_details { messages_number messages_size }"""
 
 
-def read_work(client, work_id: str) -> dict:
+def read_work(client, work_id: str, *, include_evidence: bool = False) -> dict:
+    evidence = "event_source_id draft_context connector { id name } messages { timestamp message }" if include_evidence else ""
     result = client.query(
-        """query WorkStatus($id: ID!) {
-            work(id: $id) { id status processed_time completed_time errors { message } }
-        }""",
+        f"""query WorkStatus($id: ID!) {{
+            work(id: $id) {{ id status processed_time completed_time errors {{ message }} {evidence} }}
+        }}""",
         {"id": work_id},
     )
     work = result["data"]["work"]

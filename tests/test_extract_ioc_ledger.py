@@ -1,0 +1,133 @@
+from opencti_mcp.extract_ioc_ledger import extract_lines, build_ledger, main
+
+
+def line(text, top=10):
+    return {'text': text, 'x0': 10, 'top': top, 'x1': 500, 'bottom': top + 10}
+
+
+def test_normalization_dedup_provenance_and_exact_exclusion():
+    records = extract_lines([
+        line('Индикаторы компрометации'),
+        line('Evil[.]example evil.example 192.0.2.1 192.0.2.10', 30),
+        line('hxxps://evil[.]example/path', 50),
+    ], 'report.pdf', 2, {'evil.example', '192.0.2.1'})
+    indexed = {(r['observable_type'], r['value']): r for r in records}
+    assert indexed['Domain-Name', 'evil.example']['status'] == 'excluded'
+    assert len(indexed['Domain-Name', 'evil.example']['occurrences']) == 2
+    assert indexed['IPv4-Addr', '192.0.2.1']['status'] == 'excluded'
+    assert indexed['IPv4-Addr', '192.0.2.10']['status'] == 'candidate'
+    url = indexed['Url', 'https://evil.example/path']
+    assert url['status'] == 'candidate'
+    assert url['occurrences'][0]['page'] == 2
+    assert url['occurrences'][0]['section'] == 'Индикаторы компрометации'
+    assert url['occurrences'][0]['bbox'] == [10, 50, 500, 60]
+
+
+def test_hashes_unsupported_algorithms_and_wrapped_review():
+    records = extract_lines([
+        line('a' * 64), line('b' * 40, 30), line('c' * 32, 50),
+        line('d' * 40, 70), line('e' * 24, 82),
+        line('hxxps://bad[.]example/long', 110), line('continuation', 122),
+    ], 'report.pdf', 1, set())
+    indexed = {r['value']: r for r in records}
+    assert indexed['a' * 64]['hash_algorithm'] == 'SHA-256'
+    assert indexed['b' * 40]['status'] == 'unsupported'
+    assert indexed['c' * 32]['status'] == 'unsupported'
+    assert indexed['d' * 40 + 'e' * 24]['status'] == 'review'
+    assert indexed['https://bad.example/longcontinuation']['status'] == 'review'
+    assert indexed['https://bad.example/long']['status'] == 'review'
+
+
+def test_no_partial_matches_for_email_filenames_or_invalid_ipv4():
+    records = extract_lines([line('user@example.org payload.exe 999.1.1.1 2001:db8::1')], 'x', 1, set())
+    assert [(r['observable_type'], r['value']) for r in records] == [('IPv6-Addr', '2001:db8::1')]
+
+
+def test_cli_missing_input_records_failure(tmp_path):
+    output = tmp_path / 'ledger.json'
+    assert main([str(tmp_path / 'missing.pdf'), '--output', str(output)]) == 1
+    import json
+    data = json.loads(output.read_text(encoding='utf-8'))
+    assert data['files'][0]['error']
+    assert data['summary']['files_failed'] == 1
+
+def test_wrapped_url_with_closing_punctuation_is_not_trusted_as_partial():
+    records = extract_lines([line('See https://example.org/vse-'),
+                             line('dokumenty/report).', 22)], 'x', 1, set())
+    values = {r['value']: r['status'] for r in records}
+    assert values['https://example.org/vse-'] == 'review'
+    assert values['https://example.org/vse-dokumenty/report'] == 'review'
+
+def test_real_pdf_text_and_blank_page_coverage(tmp_path):
+    import pytest
+    pytest.importorskip('pdfplumber')
+    # Minimal two-page PDF: text page and blank page, no PDF writer dependency.
+    objects = [
+        b'<< /Type /Catalog /Pages 2 0 R >>',
+        b'<< /Type /Pages /Kids [3 0 R 6 0 R] /Count 2 >>',
+        b'<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>',
+        b'<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>',
+        b'<< /Length 53 >>\nstream\nBT /F1 12 Tf 50 700 Td (evil.example 192.0.2.1) Tj ET\nendstream',
+        b'<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>',
+    ]
+    data = b'%PDF-1.4\n'
+    offsets = []
+    for i, obj in enumerate(objects, 1):
+        offsets.append(len(data))
+        data += str(i).encode() + b' 0 obj\n' + obj + b'\nendobj\n'
+    xref = len(data)
+    data += b'xref\n0 7\n0000000000 65535 f \n'
+    data += b''.join(f'{o:010d} 00000 n \n'.encode() for o in offsets)
+    data += f'trailer\n<< /Size 7 /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF'.encode()
+    pdf = tmp_path / 'fixture.pdf'
+    pdf.write_bytes(data)
+    ledger = build_ledger([pdf])
+    assert ledger['files'][0]['error'] is None
+    assert ledger['files'][0]['pages'] == 2
+    assert ledger['files'][0]['text_pages'] == 1
+    assert ledger['files'][0]['warnings'] == [{'page': 2, 'reason': 'no_extractable_text_no_ocr'}]
+    assert {r['value'] for r in ledger['indicators']} == {'evil.example', '192.0.2.1'}
+    assert ledger['indicators'][0]['occurrences'][0]['bbox'][0] == 50
+
+def test_invalid_hash_lengths_do_not_crash_or_emit_partial_hash():
+    records = extract_lines([line('a' * 56)], 'x', 1, set())
+    assert records == []
+
+
+def test_expanded_ipv6_exclusion_matches_canonical_address(tmp_path):
+    # Exclusion normalization is part of the public ledger boundary.
+    data = build_ledger([], {'2001:0db8:0:0:0:0:0:1', 'EVIL[.]EXAMPLE'})
+    assert data['exclusions'] == ['2001:db8::1', 'evil.example']
+
+def test_url_embedded_hash_and_ip_are_not_separate_observables():
+    value = 'a' * 64
+    records = extract_lines([line(f'https://192.0.2.1/{value}'),
+                             line('192.0.2.1', 40)], 'x', 1, set())
+    assert {(r['observable_type'], r['value']) for r in records} == {
+        ('Url', f'https://192.0.2.1/{value}'), ('IPv4-Addr', '192.0.2.1')}
+    ip = next(r for r in records if r['observable_type'] == 'IPv4-Addr')
+    assert len(ip['occurrences']) == 1
+
+
+def test_coordinate_lines_preserve_table_column_separation():
+    from opencti_mcp.extract_ioc_ledger import coordinate_lines
+    words = [dict(text='a' * 32, x0=10, x1=160, top=10, bottom=20),
+             dict(text='b' * 32, x0=300, x1=450, top=10, bottom=20),
+             dict(text='next', x0=10, x1=40, top=30, bottom=40)]
+    lines = coordinate_lines(words)
+    assert [r['text'] for r in lines] == ['a' * 32, 'b' * 32, 'next']
+    records = extract_lines(lines, 'x', 1, set())
+    assert {r['value'] for r in records} == {'a' * 32, 'b' * 32}
+
+def test_wrapped_hash_looks_past_other_table_column():
+    lines = [dict(text='a' * 40, x0=10, x1=160, top=10, bottom=20),
+             dict(text='b' * 32, x0=300, x1=450, top=10, bottom=20),
+             dict(text='c' * 24, x0=10, x1=130, top=22, bottom=32)]
+    records = extract_lines(lines, 'x', 1, set())
+    wrapped = next(r for r in records if r['value'] == 'a' * 40 + 'c' * 24)
+    assert wrapped['status'] == 'review'
+    assert [o['line'] for o in wrapped['occurrences']] == [1, 3]
+
+
+def test_trailing_dot_in_exclusions_normalizes():
+    assert build_ledger([], ['evil.example.'])['exclusions'] == ['evil.example']
