@@ -23,7 +23,7 @@ Pass `draft_id` to `create_observable` to create the object inside an open draft
 Use `get_draft_enrichment_summary` with up to 100 work IDs to check status. Set `include_changes=false` for polling and `include_evidence=true` to request work context and connector messages. An entry with completed work and recorded errors is counted as `complete_with_errors`. Work evidence may lack an attributable verdict. Use the draft cursor to review further pages of changes without resending work IDs.
 
 `get_draft_entities` returns observable values, scores, labels, pending operations, and note contents. Use `include_details=false` for the basic listing or `get_draft_entity_counts` for counts by concrete type across all pages.
-
+П
 Before publishing, run `reconcile_ioc_draft` with per-observable decisions (`keep`, `remove`, `review`), exact exclusions, and separately reviewed connector change IDs. Review the resulting linked and unexpected changes before approving a commit. Save the expected set of keepers with their draft STIX IDs and metadata.
 
 After the draft reaches `validated`, call `verify_draft_publication` with `draft_id`, `label`, and batches of up to 100 `expected` objects. Each accepts `observable_type`, `value`, optional `standard_id`, `score` and `markings`. The result distinguishes exact-value matches with changed IDs from missing and unresolved objects. Expected markings must all be present. The legacy `standard_ids` input continues to check IDs and labels. Verification reports current state, including pre-existing objects.

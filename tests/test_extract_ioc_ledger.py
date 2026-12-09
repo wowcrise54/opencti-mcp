@@ -39,8 +39,26 @@ def test_hashes_unsupported_algorithms_and_wrapped_review():
 
 
 def test_no_partial_matches_for_email_filenames_or_invalid_ipv4():
-    records = extract_lines([line('user@example.org payload.exe 999.1.1.1 2001:db8::1')], 'x', 1, set())
+    records = extract_lines([line('user@example.org payload.exe 1.lnk 999.1.1.1 2001:db8::1')], 'x', 1, set())
     assert [(r['observable_type'], r['value']) for r in records] == [('IPv6-Addr', '2001:db8::1')]
+
+
+def test_terminal_periods_are_punctuation_but_internal_dots_are_not():
+    records = extract_lines([
+        line('192[.]0[.]2[.]1.'),
+        line('198[.]51[.]100[.]2. Следующая строка', 30),
+        line('Example[.]test.', 50),
+        line('host[.]example[.]test. Конец', 70),
+        line('192.0.2.3.4 192.0.2.5.local 198.51.100.3:8080', 90),
+        line('user@example.test. file.example.test-1 tail.example..invalid', 110),
+    ], 'report.pdf', 1, {'example.test'})
+    assert {(r['observable_type'], r['value'], r['status']) for r in records} == {
+        ('IPv4-Addr', '192.0.2.1', 'candidate'),
+        ('IPv4-Addr', '198.51.100.2', 'candidate'),
+        ('Domain-Name', 'example.test', 'excluded'),
+        ('Domain-Name', 'host.example.test', 'candidate'),
+        ('Domain-Name', '192.0.2.5.local', 'candidate'),
+    }
 
 
 def test_cli_missing_input_records_failure(tmp_path):

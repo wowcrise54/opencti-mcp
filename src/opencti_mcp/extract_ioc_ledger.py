@@ -9,9 +9,10 @@ import re
 
 URL = re.compile(r'(?i)\b(?:https?|hxxps?)://[^\s<>"\u201c\u201d]+')
 HASH = re.compile(r'(?<![\w])(?:[a-fA-F0-9]{64}|[a-fA-F0-9]{40}|[a-fA-F0-9]{32})(?![\w])')
-DOMAIN = re.compile(r'(?i)(?<![\w@.-])(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}(?![\w.-])')
-IP = re.compile(r'(?<![\w.:])(?:[0-9]{1,3}\.){3}[0-9]{1,3}(?![\w.:])|(?<![\w:])(?:[a-fA-F0-9]{0,4}:){2,}[a-fA-F0-9:.]{0,39}(?![\w:])')
-FILE_SUFFIXES = {'exe', 'dll', 'pdf', 'doc', 'docx', 'xls', 'xlsx', 'ppt', 'pptx', 'zip', 'rar', '7z', 'txt', 'json', 'xml', 'csv', 'png', 'jpg', 'py', 'ps1', 'bat', 'sh', 'bin', 'dat', 'log', 'js', 'vbs', 'sys', 'so'}
+# A terminal period is punctuation. A dot followed by more token characters still belongs to the token.
+DOMAIN = re.compile(r'(?i)(?<![\w@.-])(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}(?![\w-]|\.[\w.-])')
+IP = re.compile(r'(?<![\w.:])(?:[0-9]{1,3}\.){3}[0-9]{1,3}(?![\w:]|\.[\w.:])|(?<![\w:])(?:[a-fA-F0-9]{0,4}:){2,}[a-fA-F0-9:.]{0,39}(?![\w:])')
+FILE_SUFFIXES = {'exe', 'dll', 'pdf', 'doc', 'docx', 'xls', 'xlsx', 'ppt', 'pptx', 'zip', 'rar', '7z', 'txt', 'json', 'xml', 'csv', 'png', 'jpg', 'py', 'ps1', 'bat', 'sh', 'bin', 'dat', 'log', 'js', 'vbs', 'sys', 'so', 'lnk'}
 LIMITS = [
     'Passive text extraction only; no URLs opened, DNS requests, enrichment, or publication.',
     'No OCR: scanned/image-only pages are not searched. Text-bearing pages may still contain unread images.',
