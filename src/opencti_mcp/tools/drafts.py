@@ -14,7 +14,8 @@ if TYPE_CHECKING:
 from opencti_mcp.core.common import ToolError, execute, text_arg, validate_page
 from opencti_mcp.core.pagination import relay_page
 from opencti_mcp.services.intelligence import IntelligenceService
-from opencti_mcp.tools.platform import read_work
+from opencti_mcp.services.draft_enrichment import summarize_work
+from opencti_mcp.infrastructure.workflow_store import WorkflowStore
 from opencti_mcp.tools.read import IoCInput
 
 _FIELDS = "id name description draft_status created_at processingCount"
@@ -370,38 +371,74 @@ def register_draft_tools(mcp: MCPServer, factory) -> None:
         draft_id: str, work_ids: list[str] | None = None,
         limit: int = 25, cursor: str | None = None,
         include_changes: bool = True, include_evidence: bool = False,
+        work_cursor: str | None = None,
     ) -> dict:
         """Check up to 100 works. Skip draft pages for polling. Request raw work evidence for attribution."""
         def operation():
             workspace = text_arg(draft_id, "draft_id", 128)
             if len(work_ids or []) > 100:
                 raise ToolError("INVALID_ARGUMENT", "Expected at most 100 work IDs")
-            ids = dict.fromkeys(text_arg(work_id, "work_id", 512) for work_id in work_ids or [])
+            ids = list(dict.fromkeys(text_arg(work_id, "work_id", 512) for work_id in work_ids or []))
+            store = WorkflowStore.from_factory(factory)
+            recorded = store.jobs(workspace) if store else []
+            by_work = {job["work_id"]: job for job in recorded if job.get("work_id")}
+            unresolved = [job for job in recorded if not job.get("work_id")]
+            if work_ids is None and store:
+                ids = list(by_work)
+            if work_ids is not None and store and any(work_id not in by_work for work_id in ids):
+                raise ToolError("UNKNOWN_WORK", "Requested work does not belong to this recorded draft")
+            # Automatic retrieval is paginated independently from draft changes.
+            offset = 0
+            if work_ids is None and store and work_cursor is not None:
+                if not work_cursor.isascii() or not work_cursor.isdigit():
+                    raise ToolError("INVALID_ARGUMENT", "Invalid work cursor")
+                offset = int(work_cursor)
+                if offset > len(ids):
+                    raise ToolError("INVALID_ARGUMENT", "Invalid work cursor")
+            total = len(ids)
+            if work_ids is None and store:
+                ids = ids[offset:offset + 100]
             draft, changes = {"data": None}, {"data": None, "pagination": None}
+            section_errors = {}
             if include_changes:
                 draft = get_draft_workspaces(workspace)
                 if not draft["success"]:
-                    raise ToolError(draft["error"]["code"], draft["error"]["message"])
+                    section_errors["draft"] = draft["error"]
                 changes = get_draft_entities(workspace, limit=limit, cursor=cursor)
                 if not changes["success"]:
-                    raise ToolError(changes["error"]["code"], changes["error"]["message"])
+                    section_errors["changes"] = changes["error"]
             jobs = []
             if ids:
                 client = factory.create()
                 for work_id in ids:
-                    result = execute(lambda: read_work(client, work_id, include_evidence=include_evidence))
-                    work = result["data"] or {}
-                    status = work.get("status")
-                    if status == "complete" and work.get("errors"):
-                        status = "complete_with_errors"
-                    jobs.append({"work_id": work_id, "work": result["data"], "error": result["error"],
-                                 "status": status or "unconfirmed",
-                                 "draft_context_matches": (work["draft_context"] == workspace
-                                                           if work.get("draft_context") else None)})
+                    jobs.append(summarize_work(client, work_id, workspace, by_work.get(work_id), include_evidence))
+            if include_evidence and recorded:
+                # Read only one explicitly scoped object per job. Missing score is not zero.
+                from opencti_mcp.infrastructure.graphql import draft_graphql
+                for item in jobs:
+                    if not item.get("observable_id"):
+                        continue
+                    result = execute(lambda: {"data": draft_graphql(factory.settings, workspace, """
+                        query EvidenceTarget($id: String!) {
+                            stixCoreObject(id: $id) {
+                                id draftVersion { draft_operation }
+                                ... on StixCyberObservable { x_opencti_score }
+                            }
+                        }
+                    """, {"id": item["observable_id"]}).get("stixCoreObject")})
+                    target = result["data"] or {}
+                    item["score_after"] = target.get("x_opencti_score")
+                    item["score_error"] = result["error"]
             return {
                 "data": {"draft_id": workspace, "draft": draft["data"], "changes": changes["data"],
                          "counts": dict(Counter(job["status"] for job in jobs)),
-                         "submitted_works": jobs, "work_ids_verified_against_draft": False},
+                         "submitted_works": jobs,
+                         "work_ids_verified_against_draft": bool(jobs) and all(j["work_identity_verified"] for j in jobs),
+                         "unconfirmed_submissions": [{"job_id": j["job_id"], "observable_id": j["observable_id"],
+                                                      "status": j["submission_status"]} for j in unresolved],
+                         "work_total": total,
+                         "next_work_cursor": str(offset + len(ids)) if work_ids is None and offset + len(ids) < total else None,
+                         "partial": bool(section_errors), "section_errors": section_errors},
                 "pagination": changes["pagination"],
             }
 

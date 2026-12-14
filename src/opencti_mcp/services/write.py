@@ -77,6 +77,8 @@ class WriteService:
         self.factory = factory
         self.policy = policy or WritePolicy()
         path = os.getenv("OPENCTI_MCP_IDEMPOTENCY_DB")
+        from opencti_mcp.infrastructure.workflow_store import WorkflowStore
+        self.workflow_store = WorkflowStore.from_factory(factory)
         self.idempotency = IdempotencyStore()
         if path:
             settings = factory.settings
@@ -200,7 +202,9 @@ class WriteService:
                   draftWorkspaceEntities(draftId: $draft, first: 100, after: $after) {
                     pageInfo { hasNextPage endCursor }
                     edges { node { id entity_type draftVersion { draft_operation }
-                      ... on StixCyberObservable { observableId: id observable_value }
+                      ... on StixCyberObservable { observableId: id observable_value x_opencti_score }
+                       ... on StixFile { hashes { algorithm hash } }
+                       standard_id
                     } }
                   }
                 }
@@ -241,6 +245,8 @@ class WriteService:
 
         items = [{"observable_id": node["id"], "type": node["entity_type"],
                   "value": node.get("observable_value"), "connector_id": by_type[node["entity_type"]],
+                  "score_before": node.get("x_opencti_score"), "standard_id": node.get("standard_id"),
+                  "hashes_before": node.get("hashes") or [],
                   "status": "planned" if by_type[node["entity_type"]] else "unsupported"}
                  for node in selected.values()]
         planned = sum(item["status"] == "planned" for item in items)
@@ -250,6 +256,15 @@ class WriteService:
             for item in items:
                 if item["status"] != "planned":
                     continue
+                job_id = None
+                if self.workflow_store:
+                    job, created = self.workflow_store.reserve_job(draft_id, item)
+                    job_id = job["job_id"]
+                    item["job_id"] = job_id
+                    if not created:
+                        item.update(status="queued" if job.get("work_id") else "unconfirmed",
+                                    work_id=job.get("work_id"), replayed=True)
+                        continue
                 try:
                     data = self._draft_graphql(draft_id, """
                         mutation ($id: ID!, $connector: ID!) {
@@ -257,6 +272,8 @@ class WriteService:
                         }
                     """, {"id": item["observable_id"], "connector": item["connector_id"]})
                     work = (data.get("stixCoreObjectEdit") or {}).get("askEnrichment") or {}
+                    if self.workflow_store:
+                        self.workflow_store.finish_submission(job_id, work.get("id"))
                     if work.get("id"):
                         item.update(status="queued", work_id=work["id"])
                     else:
