@@ -76,3 +76,21 @@ calling OpenCTI. Unconfirmed commits need operator investigation. The guard cann
 atomically lock direct OpenCTI API/UI activity; upstream changes between the final
 check and mutation remain a race. Test against the installed OpenCTI schema before
 enabling strict mode in production.
+
+### Existing Docker volumes and SQLite permissions
+
+The MCP image runs as UID/GID 65532 and creates /data with ownership
+65532:65532 and mode 0700. New named volumes inherit these permissions.
+An existing volume created with root ownership is not repaired by rebuilding
+the image. Stop MCP, rebuild, and repair the existing named volume once:
+
+    docker compose stop opencti-mcp
+    docker compose build opencti-mcp
+    docker compose run --rm --no-deps --user 0:0 --entrypoint sh opencti-mcp -c 'chown 65532:65532 /data && chmod 0700 /data && find /data -maxdepth 1 -type f -name "*.sqlite3*" -exec chown 65532:65532 {} + -exec chmod 0600 {} +'
+    docker compose up -d --no-deps --force-recreate opencti-mcp
+
+This preserves the databases and their journal/WAL files. Do not remove the
+volume to fix permissions. The root override is for this one maintenance
+command only; the server must continue running as UID 65532. For custom
+database paths or bind mounts, ensure the runtime user owns and can write
+the parent directory and existing database files.
