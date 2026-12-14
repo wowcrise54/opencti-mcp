@@ -765,9 +765,45 @@ def register_draft_write_tools(mcp: MCPServer, service: WriteService) -> None:
 
 
     @mcp.tool()
-    def commit_draft(draft_id: str, dry_run: bool = True, confirm: bool = False) -> dict:
-        """Submit a draft for asynchronous validation and publication."""
-        return execute(lambda: {"data": service.commit_draft(draft_id, dry_run, confirm)})
+    def prepare_draft_publication(
+        draft_id: str, decisions: list[DraftDecision],
+        excluded: list[IoCInput] | None = None,
+        reviewed_changes: dict[str, str] | None = None,
+        label: str = "min_obr",
+        dry_run: bool = True, confirm: bool = False,
+    ) -> dict:
+        """Evaluate publication gates; persist the plan only on confirmed execution."""
+        from opencti_mcp.services.draft_publication import DraftPublicationService
+        def operation():
+            service._authorize(dry_run, confirm)
+            if not 1 <= len(decisions) <= 5000 or len(excluded or []) > 5000:
+                raise ToolError("INVALID_ARGUMENT", "Invalid decision or exclusion count")
+            guard = DraftPublicationService(service.factory, service.workflow_store)
+            args = (text_arg(draft_id, "draft_id", 128), [item.model_dump() for item in decisions],
+                    [item.model_dump() for item in excluded or []], reviewed_changes, label)
+            return {"data": guard.evaluate(*args) if dry_run else guard.prepare(*args)}
+        return execute(operation)
+
+    @mcp.tool()
+    def get_draft_publication_plan(draft_id: str, plan_id: str) -> dict:
+        """Read a stored publication plan, including its trusted approval state."""
+        def operation():
+            if service.workflow_store is None:
+                raise ToolError("WORKFLOW_STORE_REQUIRED", "Configure a persistent workflow database")
+            # Verify upstream workspace access, not only local storage identity.
+            response = service.factory.create().query(
+                "query PlanWorkspace($id: String!) { draftWorkspace(id: $id) { id } }",
+                {"id": draft_id})["data"]["draftWorkspace"]
+            if not response or response["id"] != draft_id:
+                raise ToolError("NOT_FOUND", "Draft is unavailable")
+            return {"data": service.workflow_store.plan(draft_id, plan_id)}
+        return execute(operation)
+
+    @mcp.tool()
+    def commit_draft(draft_id: str, dry_run: bool = True, confirm: bool = False,
+                     publication_plan_id: str | None = None) -> dict:
+        """Submit a draft; strict mode requires an independently approved current plan."""
+        return execute(lambda: {"data": service.commit_draft(draft_id, dry_run, confirm, publication_plan_id)})
 
     @mcp.tool()
     def discard_draft(draft_id: str, dry_run: bool = True, confirm: bool = False) -> dict:

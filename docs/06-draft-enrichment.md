@@ -23,7 +23,56 @@ Pass `draft_id` to `create_observable` to create the object inside an open draft
 Use `get_draft_enrichment_summary` with up to 100 work IDs to check status. Set `include_changes=false` for polling and `include_evidence=true` to request work context and connector messages. An entry with completed work and recorded errors is counted as `complete_with_errors`. Work evidence may lack an attributable verdict. Use the draft cursor to review further pages of changes without resending work IDs.
 
 `get_draft_entities` returns observable values, scores, labels, pending operations, and note contents. Use `include_details=false` for the basic listing or `get_draft_entity_counts` for counts by concrete type across all pages.
-П
 Before publishing, run `reconcile_ioc_draft` with per-observable decisions (`keep`, `remove`, `review`), exact exclusions, and separately reviewed connector change IDs. Review the resulting linked and unexpected changes before approving a commit. Save the expected set of keepers with their draft STIX IDs and metadata.
 
 After the draft reaches `validated`, call `verify_draft_publication` with `draft_id`, `label`, and batches of up to 100 `expected` objects. Each accepts `observable_type`, `value`, optional `standard_id`, `score` and `markings`. The result distinguishes exact-value matches with changed IDs from missing and unresolved objects. Expected markings must all be present. The legacy `standard_ids` input continues to check IDs and labels. Verification reports current state, including pre-existing objects.
+
+
+## Guarded workflow (experimental)
+
+The Docker Compose service mounts persistent workflow and idempotency databases.
+Outside Compose, configure OPENCTI_MCP_WORKFLOW_DB explicitly. Protect the database
+and upstream credentials from agent shell access. Jobs are scoped to the upstream
+credential and draft. A reserved job with no work ID must be investigated, not
+resubmitted. This version permits one enrichment submission per observable and
+connector in a draft.
+
+The enrichment summary automatically pages recorded work IDs when no IDs are supplied.
+Use next_work_cursor as work_cursor independently of the draft entity cursor.
+An unavailable changes section no longer suppresses work status. A verdict is
+verified only from an independently trusted receipt matching the recorded work,
+observable, value, connector and draft. No verdict is derived from score. A connector
+adapter is still required to write those receipts automatically; the existing
+OpenTIP connector is not modified in this repository.
+
+The read-only check_draft_hash_collisions tool checks exact ownership of supported
+hashes in draft and main. It fails closed if lookup is incomplete. Live filter
+support for MD5 and SHA-1 must be confirmed. It does not prevent the external
+connector from importing conflicting hashes before the check.
+
+Strict publication is opt-in via OPENCTI_MCP_STRICT_IOC_PUBLICATION=true and applies
+to all MCP draft commits in that deployment. Prepare a plan with
+prepare_draft_publication using final decisions, expected standard IDs, scores,
+markings, exact exclusions and reviewed_changes (ID to content digest). Review all
+change digests; the plan is not a substitute for analyst review. keep_without_label
+means the target label must be absent. A generic accepted_change_ids list cannot
+override deletes in reconciliation. Use dry_run=false and confirm=true to save a
+plan after preview.
+
+From a trusted operator environment (not the agent shell), inspect and approve:
+
+    python -m opencti_mcp.workflow_admin view DRAFT_ID PLAN_ID
+    python -m opencti_mcp.workflow_admin approve DRAFT_ID PLAN_ID SNAPSHOT_DIGEST --reviewer OPERATOR
+
+The CLI must use the same upstream credential and workflow database as the MCP
+instance. The reviewer field is an operator audit label, not authentication;
+security depends on OS/database access control. A trusted connector adapter may
+also record a structured receipt with record-receipt RECEIPT_FILE. Never give the
+agent access to the database or the approval/receipt CLI.
+
+Call commit_draft with publication_plan_id and normal write confirmation. Strict
+mode rechecks the plan and records an irreversible submission reservation before
+calling OpenCTI. Unconfirmed commits need operator investigation. The guard cannot
+atomically lock direct OpenCTI API/UI activity; upstream changes between the final
+check and mutation remain a race. Test against the installed OpenCTI schema before
+enabling strict mode in production.
