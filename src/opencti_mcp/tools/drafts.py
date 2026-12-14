@@ -55,7 +55,7 @@ class ExpectedObservable(IoCInput):
 
 
 class DraftDecision(ExpectedObservable):
-    decision: Literal["keep", "remove", "review"]
+    decision: Literal["keep", "keep_without_label", "remove", "review"]
 
 
 class DraftStageItem(IoCInput):
@@ -445,6 +445,13 @@ def register_draft_tools(mcp: MCPServer, factory) -> None:
         return execute(operation)
 
     @mcp.tool()
+    def check_draft_hash_collisions(draft_id: str) -> dict:
+        """Inspect all file identity conflicts without changing OpenCTI."""
+        from opencti_mcp.services.hash_collisions import HashCollisionService
+        return execute(lambda: {"data": HashCollisionService(factory).inspect(
+            text_arg(draft_id, "draft_id", 128))})
+
+    @mcp.tool()
     def reconcile_ioc_draft(
         draft_id: str, decisions: list[DraftDecision], excluded: list[IoCInput] | None = None,
         accepted_change_ids: list[str] | None = None, label: str = "min_obr",
@@ -491,6 +498,9 @@ def register_draft_tools(mcp: MCPServer, factory) -> None:
                 operation = (row.get("draftVersion") or {}).get("draft_operation")
                 change = {"id": row["id"], "standard_id": row.get("standard_id"),
                           "type": kind, "operation": operation}
+                if operation in {"delete", "delete_linked"}:
+                    unexpected.append(change)
+                    continue
                 if operation == "update_linked":
                     linked.append(change)
                     continue
@@ -529,7 +539,8 @@ def register_draft_tools(mcp: MCPServer, factory) -> None:
                     markings = {item["definition"] for item in row.get("objectMarking") or []}
                     matches_expectations = (
                         (kind, value) not in blocked
-                        and expected_label in labels
+                        and (expected_label not in labels if expected.decision == "keep_without_label"
+                             else expected_label in labels)
                         and (expected.standard_id is None or row.get("standard_id") == expected.standard_id)
                         and (expected.score is None or row.get("x_opencti_score") == expected.score)
                         and set(expected.markings) <= markings
