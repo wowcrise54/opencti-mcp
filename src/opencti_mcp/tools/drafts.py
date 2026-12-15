@@ -5,7 +5,7 @@ import json
 from typing import TYPE_CHECKING, Literal
 from uuid import uuid4
 
-from pydantic import Field
+from pydantic import BaseModel, Field
 
 if TYPE_CHECKING:
     from mcp.server import MCPServer
@@ -56,6 +56,11 @@ class ExpectedObservable(IoCInput):
 
 class DraftDecision(ExpectedObservable):
     decision: Literal["keep", "keep_without_label", "remove", "review"]
+
+
+class DraftChangeInput(BaseModel):
+    id: str
+    kind: Literal["entity", "relationship", "sighting"] = "entity"
 
 
 class DraftStageItem(IoCInput):
@@ -700,6 +705,30 @@ def register_draft_write_tools(mcp: MCPServer, service: WriteService) -> None:
         return execute(lambda: {"data": service.add_entities_to_draft(
             draft_id, entity_ids, container_id, dry_run, confirm,
         )})
+
+    @mcp.tool()
+    def bulk_add_draft_labels(
+        draft_id: str, entity_ids: list[str], label_name: str = "min_obr",
+        dry_run: bool = True, confirm: bool = False,
+        idempotency_key: str | None = None, preview_digest: str | None = None,
+    ) -> dict:
+        """Preview or label a bounded batch of active draft entities; verify readback."""
+        from opencti_mcp.services.draft_bulk_mutation import DraftBulkMutationService
+        return execute(lambda: {"data": DraftBulkMutationService(service).run(
+            draft_id, [{"kind": "entity", "id": i} for i in entity_ids], "label", label_name,
+            dry_run=dry_run, confirm=confirm, idempotency_key=idempotency_key, preview_digest=preview_digest)})
+
+    @mcp.tool()
+    def bulk_remove_draft_entities(
+        draft_id: str, items: list[DraftChangeInput],
+        dry_run: bool = True, confirm: bool = False,
+        idempotency_key: str | None = None, preview_digest: str | None = None,
+    ) -> dict:
+        """Revert a bounded batch of explicit draft changes, never main entities."""
+        from opencti_mcp.services.draft_bulk_mutation import DraftBulkMutationService
+        return execute(lambda: {"data": DraftBulkMutationService(service).run(
+            draft_id, [i.model_dump() for i in items], "remove", dry_run=dry_run,
+            confirm=confirm, idempotency_key=idempotency_key, preview_digest=preview_digest)})
 
     @mcp.tool()
     def remove_draft_entity(
