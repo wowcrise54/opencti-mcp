@@ -2,7 +2,7 @@
 import hashlib
 from collections import Counter
 
-from opencti_mcp.core.common import ToolError
+from opencti_mcp.core.common import ToolError, execute
 from opencti_mcp.infrastructure.workflow_store import digest
 from opencti_mcp.services.draft_enrichment import summarize_work
 from opencti_mcp.services.draft_inventory import DraftInventory, aliases, operation
@@ -54,9 +54,14 @@ class DraftEvidenceService:
             raise ToolError("WORKFLOW_STORE_REQUIRED", "Configure a persistent workflow database")
         workspace = self.inventory.workspace(draft_id)
         jobs = self.store.jobs(draft_id)
-        entities = self.inventory.all(draft_id, "entity", True)
-        relationships = self.inventory.all(draft_id, "relationship", True)
-        candidates = [r for r in entities if r.get("entity_type") == "Note"] + relationships
+        sections, section_errors = {}, {}
+        for kind in ("entity", "relationship"):
+            response = execute(lambda: {"data": self.inventory.all(draft_id, kind, True)})
+            if response["success"]:
+                sections[kind] = response["data"]
+            else:
+                section_errors[kind] = response["error"]
+        candidates = [r for r in sections.get("entity", []) if r.get("entity_type") == "Note"] + sections.get("relationship", [])
         results, work_results = [], []
         client = self.factory.create()
         for job in jobs:
@@ -89,7 +94,8 @@ class DraftEvidenceService:
                 continue
             for artifact in receipt["artifacts"]:
                 matches = [r for r in candidates if match_artifact(artifact, r, job)]
-                status = "missing" if not matches else "ambiguous" if len(matches) != 1 else (
+                section = "entity" if artifact["type"] == "note" else "relationship"
+                status = "inventory_unavailable" if section in section_errors else "missing" if not matches else "ambiguous" if len(matches) != 1 else (
                     "verified" if artifact["type"] == "note" else "matched_relationship")
                 results.append({"work_id": job["work_id"], "observable_id": job["observable_id"],
                                 "emitted_id": artifact["id"], "type": artifact["type"], "status": status,
@@ -102,6 +108,7 @@ class DraftEvidenceService:
         verified = {r["matches"][0]["id"] for r in results if r["status"] == "verified"}
         return {"draft_id": draft_id, "processing_count": workspace.get("processingCount"),
                 "works": work_results, "artifacts": results,
+                "partial": bool(section_errors), "section_errors": section_errors,
                 "counts": dict(Counter(r["status"] for r in results)),
                 "verified_note_ids": sorted(verified),
                 "unverified_change_ids": sorted(r["id"] for r in candidates if r["id"] not in verified),

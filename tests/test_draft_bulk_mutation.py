@@ -67,3 +67,22 @@ def test_unknown_removal_stops_remaining_mutations():
                   idempotency_key="key", preview_digest=plan["preview_digest"])
     assert not out["ready"] and out["counts"] == {"unconfirmed": 1, "not_attempted": 1}
     assert write.remove_draft_entity.call_count == 1
+
+
+def test_ledger_bound_batch_rejects_review_items():
+    svc, write, state = fixture()
+    write.workflow_store.decision_ledger.return_value = {
+        "revision": 1, "label": "min_obr",
+        "items": [{"observable_id": "one", "decision": "review", "identity_verified": True}]}
+    with pytest.raises(ToolError, match="outside"):
+        svc.run("draft", [{"kind": "entity", "id": "one"}], "label", "min_obr",
+                decision_revision=1)
+    write.add_label.assert_not_called()
+
+
+def test_stale_ledger_revision_blocks_preview():
+    svc, write, state = fixture()
+    write.workflow_store.decision_ledger.return_value = {"revision": 2, "label": "min_obr", "items": []}
+    with pytest.raises(ToolError, match="changed"):
+        svc.run("draft", [{"kind": "entity", "id": "one"}], "remove", decision_revision=1)
+    write.remove_draft_entity.assert_not_called()

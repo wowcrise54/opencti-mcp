@@ -40,9 +40,22 @@ class DraftBulkMutationService:
             raise ToolError("INVALID_ARGUMENT", "Only entities can receive draft labels")
         return draft_id, sorted(identities), self.write._validate_text(label, 80) if action == "label" else None
 
-    def _preview(self, draft_id, identities, action, label):
+    def _preview(self, draft_id, identities, action, label, decision_revision=None):
         self._open(draft_id)
         current = self._rows(draft_id, {kind for kind, _ in identities})
+        decision_rows = None
+        if decision_revision is not None:
+            if self.write.workflow_store is None:
+                raise ToolError("WORKFLOW_STORE_REQUIRED", "Configure a persistent workflow database")
+            ledger = self.write.workflow_store.decision_ledger(draft_id)
+            if ledger["revision"] != decision_revision:
+                raise ToolError("LEDGER_CONFLICT", "Decision ledger changed")
+            if action == "label" and label != ledger["label"]:
+                raise ToolError("LABEL_MISMATCH", "Use the decision ledger label")
+            decision_rows = {i["observable_id"]: i for i in ledger["items"]}
+            allowed = {i["observable_id"] for i in ledger["items"] if i["decision"] == ("keep" if action == "label" else "remove") and i.get("identity_verified")}
+            if any(kind != "entity" or identifier not in allowed for kind, identifier in identities):
+                raise ToolError("LEDGER_SCOPE_MISMATCH", "Batch includes changes outside the selected decision set")
         label_id = None
         if action == "label":
             label_id = self.write._get_label(self.write.factory.create(), label, False)["id"]
@@ -52,6 +65,8 @@ class DraftBulkMutationService:
             op = operation(row) if row else None
             if row is None:
                 status = "not_in_draft"
+            elif decision_rows is not None and not self._ledger_row_matches(decision_rows[identifier], row, action):
+                status = "ledger_metadata_mismatch"
             elif op not in (ACTIVE if action == "label" else REMOVABLE):
                 status = "unsupported_operation"
             elif action == "label" and row.get("objectLabel") is None:
@@ -64,23 +79,33 @@ class DraftBulkMutationService:
                          "row_digest": digest(row) if row is not None else None})
         ready = all(i["status"] in {"planned", "already_exists"} for i in plan)
         result = {"draft_id": draft_id, "action": action, "label": label, "label_id": label_id,
-                  "ready": ready, "items": plan}
+                  "ready": ready, "items": plan, "decision_revision": decision_revision}
         return {**result, "preview_digest": digest(result)}
 
+    @staticmethod
+    def _ledger_row_matches(item, row, action):
+        from opencti_mcp.services.draft_classification import row_matches
+        if not row_matches(item, row) or row.get("standard_id") != item.get("standard_id"):
+            return False
+        if action == "label":
+            return (row.get("x_opencti_score") == item.get("score_after")
+                    and set(item["expected_markings"]) <= {m.get("definition") for m in row.get("objectMarking") or []})
+        return True
+
     def run(self, draft_id, items, action, label=None, *, dry_run=True, confirm=False,
-            idempotency_key=None, preview_digest=None):
+            idempotency_key=None, preview_digest=None, decision_revision=None):
         self.write._authorize(dry_run, confirm)
         if action not in {"label", "remove"}:
             raise ToolError("INVALID_ARGUMENT", "Unknown bulk action")
         draft_id, identities, label = self._request(draft_id, items, action, label)
         if dry_run:
-            return self._preview(draft_id, identities, action, label)
+            return self._preview(draft_id, identities, action, label, decision_revision)
         key = text_arg(idempotency_key or "", "idempotency_key", 256)
         if not preview_digest:
             raise ToolError("PREVIEW_REQUIRED", "Use the digest from the successful batch preview")
 
         def perform():
-            plan = self._preview(draft_id, identities, action, label)
+            plan = self._preview(draft_id, identities, action, label, decision_revision)
             if not plan["ready"] or plan["preview_digest"] != preview_digest:
                 raise ToolError("DRAFT_CHANGED", "Batch preview is blocked or stale")
             results, stopped = [], False
@@ -89,6 +114,9 @@ class DraftBulkMutationService:
                 row = {**item}
                 if stopped:
                     row["status"] = "not_attempted"
+                elif decision_revision is not None and self.write.workflow_store.decision_ledger(draft_id)["revision"] != decision_revision:
+                    row["status"] = "ledger_changed"
+                    stopped = True
                 elif item["status"] == "already_exists":
                     row["status"] = "already_exists"
                 else:
@@ -118,7 +146,7 @@ class DraftBulkMutationService:
                     row = current.get((item["kind"], item["id"]))
                     op = operation(row) if row else None
                     item["readback_operation"] = op
-                    if item["status"] == "not_attempted":
+                    if item["status"] in {"not_attempted", "ledger_changed"}:
                         continue
                     if action == "label":
                         observed = (op in ACTIVE and row.get("objectLabel") is not None
@@ -144,6 +172,7 @@ class DraftBulkMutationService:
                 for item in results:
                     item["readback_verified"] = False
             return {"draft_id": draft_id, "action": action, "preview_digest": preview_digest,
+                    "decision_revision": decision_revision,
                     "counts": dict(Counter(item["status"] for item in results)), "items": results,
                     "readback_error": read["error"], "ready": read["success"] and all(
                         i["status"] in {"verified", "already_exists"} and i.get("readback_verified")
@@ -151,4 +180,4 @@ class DraftBulkMutationService:
                     "limits": ["Batch is not atomic; inspect partial and unknown outcomes before retry."]}
 
         return self.write.idempotency.run("draft_bulk_" + action, key,
-                                          (draft_id, identities, label, preview_digest), perform)
+                                          (draft_id, identities, label, preview_digest, decision_revision), perform)

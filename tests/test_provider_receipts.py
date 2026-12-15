@@ -82,3 +82,12 @@ def test_url_path_case_cannot_be_substituted():
     query_digest = hmac.new(KEY, b"query-v1\0url\0https://example.test/abc", hashlib.sha256).hexdigest()
     with pytest.raises(ValueError, match="query mismatch"):
         verify_receipt(token(observable_type="Url", query_type="url", query_digest=query_digest), job, KEY)
+
+
+def test_schema_two_manifest_is_verified_and_invalid_manifest_rejected():
+    note = {"type": "note", "id": "note--1", "author_ref": "identity--author",
+            "marker": "a"*32, "content_sha256": "b"*64, "object_refs": ["domain-name--x"]}
+    receipt = verify_receipt(token(schema=2, artifacts=[note]), JOB, KEY)
+    assert receipt["artifacts"] == [note] and receipt["schema"] == 2
+    with pytest.raises(ValueError):
+        verify_receipt(token(schema=2, artifacts=[{**note, "marker": "wrong"}]), JOB, KEY)

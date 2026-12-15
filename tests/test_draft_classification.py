@@ -54,3 +54,19 @@ def test_revisions_are_durable_and_credential_scoped(tmp_path):
         reopened.save_decision_ledger("draft", 1, {"items": []})
     with pytest.raises(ToolError, match="unavailable"):
         WorkflowStore(path, "other").decision_ledger("draft")
+
+
+def test_exclusion_does_not_remove_a_different_identity():
+    assert decide({**CANDIDATE, "excluded": True}, ROW, WORK, False, "TLP:AMBER")[0] == "review"
+
+
+def test_conflicting_grey_network_is_reviewed():
+    assert decide({**CANDIDATE, "conflicting_evidence": True},
+                  {**ROW, "x_opencti_score": 20}, {**WORK, "provider_verdict": "Grey"},
+                  True, "TLP:AMBER")[0] == "review"
+
+
+def test_unverified_removal_is_not_emitted():
+    item = {"type": "Domain-Name", "value": "example.test", "observable_id": "obs",
+            "decision": "remove", "draft_operation": "update", "identity_verified": False}
+    assert mutation_sets([item], "min_obr")["remove_items"] == []

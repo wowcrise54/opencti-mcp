@@ -21,6 +21,8 @@ ACTIVE = {"create", "update"}
 
 def decide(candidate, row, work, identity_verified, marking):
     """First matching rule wins. Never derive verdict from score."""
+    if row is not None and not identity_verified:
+        return "review", "identity_unverified"
     if candidate["excluded"]:
         return "remove", "exact_exclusion"
     if candidate["non_ioc"]:
@@ -51,12 +53,12 @@ def decide(candidate, row, work, identity_verified, marking):
         if candidate["conflicting_evidence"]:
             return "review", "green_conflicts_with_source_evidence"
         return "remove", "verified_green"
+    if candidate["conflicting_evidence"]:
+        return "review", "conflicting_evidence"
     if candidate["type"] in NETWORK and score <= 20:
         return "remove", "network_score_not_above_20"
     if candidate["type"] in {"Url", "StixFile"} and verdict != "Red":
         return "review", "file_or_url_malicious_verdict_not_established"
-    if candidate["conflicting_evidence"]:
-        return "review", "conflicting_evidence"
     if marking not in {m.get("definition") for m in row.get("objectMarking") or []}:
         return "review", "required_marking_unverified"
     if row.get("objectLabel") is None:
@@ -109,7 +111,7 @@ def mutation_sets(items, label):
         reconcile.append(row)
         if item["decision"] == "keep" and not item["label_present"]:
             labels.append(item["observable_id"])
-        if item["decision"] == "remove" and item["draft_operation"] in ACTIVE:
+        if item["decision"] == "remove" and item["draft_operation"] in ACTIVE and item.get("identity_verified"):
             removals.append({"id": item["observable_id"], "kind": "entity"})
     return {"label_name": label, "label_ids": labels, "remove_items": removals,
             "reconcile_decisions": reconcile,
@@ -208,7 +210,11 @@ class DraftClassificationService:
                 if action not in {"keep", "keep_without_label", "remove", "review"}:
                     raise ToolError("INVALID_DECISIONS", "Unknown manual decision")
                 row = current.get(old["observable_id"])
+                if action == "remove" and row is not None and not row_matches(old, row):
+                    raise ToolError("IDENTITY_MISMATCH", "Cannot revert a change with unverified source identity")
                 if action in {"keep", "keep_without_label"}:
+                    if not old["identity_verified"]:
+                        raise ToolError("IDENTITY_MISMATCH", "Resolve identity before retaining a candidate")
                     if (old["excluded"] or old["non_ioc"] or not old["source_validated"]
                             or old["infrastructure_risk"] != "clear"):
                         raise ToolError("UNSAFE_OVERRIDE", "Resolve source, exclusion and infrastructure blockers first")
