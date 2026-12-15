@@ -149,3 +149,55 @@ def test_wrapped_hash_looks_past_other_table_column():
 
 def test_trailing_dot_in_exclusions_normalizes():
     assert build_ledger([], ['evil.example.'])['exclusions'] == ['evil.example']
+
+
+def test_schemeless_urls_preserve_scope_without_emitting_host_or_hash():
+    digest = 'a' * 64
+    records = extract_lines([
+        line(f'youtu[.]be/AbC?x=Y example[.]test:8080/{digest} 192[.]0[.]2[.]1/path'),
+        line('example[.]test', 40),
+        line('see hxxps://example[.]test/Case?Q=X', 60),
+    ], 'report.pdf', 18, {'example.test'})
+    indexed = {(r['observable_type'], r['value']): r for r in records}
+    expected = {'youtu.be/AbC?x=Y', f'example.test:8080/{digest}', '192.0.2.1/path'}
+    for value in expected:
+        assert indexed['Url', value]['status'] == 'review'
+        assert 'missing_url_scheme' in indexed['Url', value]['reasons']
+    assert indexed['Url', 'https://example.test/Case?Q=X']['status'] == 'candidate'
+    assert indexed['Domain-Name', 'example.test']['status'] == 'excluded'
+    assert len(indexed['Domain-Name', 'example.test']['occurrences']) == 1
+    assert len(records) == 5
+
+
+def test_hash_inside_cloud_hostname_is_not_file_ioc():
+    host = 'pub-' + 'a' * 32 + '.r2.dev'
+    records = extract_lines([line(host)], 'report.pdf', 5, set())
+    assert [(r['observable_type'], r['value']) for r in records] == [('Domain-Name', host)]
+
+
+def test_partition_detects_omitted_appendix_and_counts_mixed_occurrences():
+    from opencti_mcp.extract_ioc_ledger import candidate_id, validate_partition
+    first = extract_lines([line('main.example')], 'report.pdf', 1, set())[0]
+    appendix = extract_lines([line('appendix.example')], 'report.pdf', 2, set())[0]
+    mixed = extract_lines([line('main.example')], 'report.pdf', 2, set())[0]
+    first['occurrences'].extend(mixed['occurrences'])
+    ledger = {'files': [{'path': 'report.pdf', 'pages': 3, 'error': None}], 'indicators': [first, appendix]}
+    entries = [{'candidate_id': candidate_id(first), 'decision': 'stage', 'reason': 'source-listed'}]
+    result = validate_partition(ledger, entries)
+    assert not result['ready'] and result['staging_candidates'] == []
+    assert result['page_coverage'][1]['unaccounted'] == 1
+    entries.append({'candidate_id': candidate_id(appendix), 'decision': 'review', 'reason': 'unverified appendix'})
+    result = validate_partition(ledger, entries)
+    assert result['ready'] and len(result['staging_candidates']) == 1
+    assert result['page_coverage'][1]['by_decision'] == {'stage': 1, 'review': 1}
+    assert result['page_coverage'][2]['unique_candidates'] == 0
+
+
+def test_partition_cannot_stage_unresolved_or_duplicate_candidates():
+    from opencti_mcp.extract_ioc_ledger import candidate_id, validate_partition
+    record = extract_lines([line('example.test/path')], 'report.pdf', 1, set())[0]
+    ledger = {'files': [], 'indicators': [record]}
+    entry = {'candidate_id': candidate_id(record), 'decision': 'stage', 'reason': 'wrong'}
+    assert not validate_partition(ledger, [entry])['ready']
+    entry['decision'] = 'review'
+    assert not validate_partition(ledger, [entry, entry])['ready']

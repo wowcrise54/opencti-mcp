@@ -102,3 +102,11 @@ Configure the same `OPENTIP_RECEIPT_KEY` (64 hex characters, separate from API t
 `get_draft_enrichment_summary(include_evidence=true)` validates the signature, exact recorded draft/work/observable/connector identity, observable type and provider query digest, then persists the signed receipt in the credential-scoped workflow database. Invalid, missing, conflicting or mismatched receipts are unresolved. `provider_status=no_report` is a verified lookup outcome, not a clean verdict; `provider_verdict=null` also covers unknown provider zones. The actual work status is independent of the provider result. `generated_note_ids` are STIX IDs emitted by the connector, not proof of imported Notes; `evidence_import_verified=false` remains explicit. Receipt ID identifies the signed provider evidence itself. A receipt does not override score, review or publication rules.
 
 Keys must be protected from agent execution and supplied to both services via their private environment files. Key rotation invalidates verification of old signed receipts unless the old key is restored in a controlled environment. Existing work messages without receipts cannot be retroactively attributed. Confirm that work messages preserve the complete signed payload on the deployed September platform before enabling automated decisions. Failed connector callbacks and failed submission attempts do not emit success receipts. Worker import errors remain visible in the work record.
+
+### Full-ledger coverage check
+
+The updated PDF extractor adds stable candidate IDs and per-page coverage. Scheme-less host/path/query strings remain URL review candidates, never independent host or hash matches. Before staging, save a JSON array with one `{ "candidate_id": "...", "decision": "stage|review|excluded|non_ioc|unsupported", "reason": "..." }` record for every candidate in the original full ledger, including appendices. Run:
+
+    extract-ioc-ledger --validate-partition ledger.json decisions.json --output checked.json
+
+Nonzero exit or `ready=false` means the selection is incomplete or invalid; no staging candidates are returned. This verifies candidate accounting, not OCR coverage or analyst judgment. The currently installed extractor must be upgraded separately; modifying this repository does not replace a previously pinned local executable.
