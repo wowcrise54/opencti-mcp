@@ -181,10 +181,10 @@ class DraftPublicationService:
             if not job.get("work_id"):
                 blockers.append("UNCONFIRMED_SUBMISSION:" + job["job_id"])
                 continue
-            result = summarize_work(client, job["work_id"], draft_id, job, True)
+            result = summarize_work(client, job["work_id"], draft_id, job, True, self.store)
             work_checks.append({key: result.get(key) for key in (
                 "work_id", "status", "work_identity_verified", "provider_verdict",
-                "attribution_status", "evidence_ids")})
+                "attribution_status", "evidence_ids", "provider_status", "receipt_id")})
             if result["status"] not in TERMINAL_WORK_STATUSES or not result["work_identity_verified"]:
                 blockers.append("WORK_UNRESOLVED:" + job["work_id"])
         # Unattributed provider evidence remains visible to the independent reviewer.

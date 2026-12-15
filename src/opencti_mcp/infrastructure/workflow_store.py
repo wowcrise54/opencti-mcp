@@ -122,13 +122,21 @@ class WorkflowStore:
 
     def record_receipt(self, receipt):
         """Trusted operator/connector interface, never exposed as an MCP tool."""
-        required = ("draft_id", "work_id", "observable_id", "connector_id", "value", "provider_verdict")
+        required = ("draft_id", "work_id", "observable_id", "connector_id", "value")
         if not isinstance(receipt, dict) or any(
             not isinstance(receipt.get(key), str) or not receipt[key] for key in required
         ):
             raise ToolError("INVALID_RECEIPT", "Missing receipt identity or verdict")
-        if receipt["provider_verdict"] not in {"Red", "Yellow", "Grey", "Green"}:
-            raise ToolError("INVALID_RECEIPT", "Unsupported OpenTIP verdict")
+        receipt = dict(receipt)
+        from opencti_mcp.services.provider_receipts import ZONES
+        verdict = receipt.get("provider_verdict")
+        if verdict is not None:
+            normalized = ZONES.get(verdict.strip().lower()) if isinstance(verdict, str) else None
+            if normalized is None:
+                raise ToolError("INVALID_RECEIPT", "Unsupported OpenTIP verdict")
+            receipt["provider_verdict"] = normalized
+        elif not receipt.get("signed_receipt") or receipt.get("provider_status") not in {"no_report", "report"}:
+            raise ToolError("INVALID_RECEIPT", "Missing OpenTIP verdict")
         if not isinstance(receipt.get("evidence_ids", []), list) or any(
             not isinstance(value, str) or not value for value in receipt.get("evidence_ids", [])
         ):
@@ -140,8 +148,16 @@ class WorkflowStore:
             if not row:
                 raise ToolError("UNKNOWN_WORK", "Receipt has no recorded submission")
             job = self._job(row)
-            if any(job.get(key) != receipt[key] for key in required[:-1]):
+            if any(job.get(key) != receipt[key] for key in required):
                 raise ToolError("RECEIPT_MISMATCH", "Receipt does not match the recorded submission")
+            if receipt.get("signed_receipt"):
+                from opencti_mcp.services.provider_receipts import signing_key, verify_receipt
+                try:
+                    key = signing_key(job["connector_id"])
+                    if key is None or verify_receipt(receipt["signed_receipt"], job, key) != receipt:
+                        raise ValueError("Receipt mismatch")
+                except (ValueError, TypeError, KeyError) as exc:
+                    raise ToolError("INVALID_RECEIPT", "Signed receipt verification failed") from exc
             serialized = canonical_json(receipt)
             if row["receipt"] is not None and row["receipt"] != serialized:
                 raise ToolError("RECEIPT_CONFLICT", "A different receipt already exists")

@@ -411,7 +411,7 @@ def register_draft_tools(mcp: MCPServer, factory) -> None:
             if ids:
                 client = factory.create()
                 for work_id in ids:
-                    jobs.append(summarize_work(client, work_id, workspace, by_work.get(work_id), include_evidence))
+                    jobs.append(summarize_work(client, work_id, workspace, by_work.get(work_id), include_evidence, store))
             if include_evidence and recorded:
                 # Read only one explicitly scoped object per job. Missing score is not zero.
                 from opencti_mcp.infrastructure.graphql import draft_graphql
