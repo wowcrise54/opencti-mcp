@@ -111,3 +111,14 @@ def test_reconcile_uses_saved_revision_and_no_note_gate(monkeypatch):
     assert result["ready"] and result["decision_revision"] == 1
     assert evaluator.evaluate.call_args.args[1] == ledger["reconcile_decisions"]
     assert evaluator.evaluate.call_args.kwargs["require_no_notes"] is True
+
+
+def test_publication_plan_requires_matching_reconciliation(monkeypatch):
+    svc, write, rows, ledger = fixture()
+    svc.workflow.reconcile = Mock(return_value={"ready": True, "snapshot_digest": "current",
+                                                 "decision_revision": 1})
+    with pytest.raises(ToolError, match="successful reconciliation"):
+        svc.workflow.prepare_publication("draft", 1, dry_run=False, snapshot_digest="old")
+    write.workflow_store.save_plan.assert_not_called()
+    svc.workflow.prepare_publication("draft", 1, dry_run=False, snapshot_digest="current")
+    write.workflow_store.save_plan.assert_called_once()

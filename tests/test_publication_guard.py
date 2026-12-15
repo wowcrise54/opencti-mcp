@@ -29,3 +29,19 @@ def test_stale_plan_is_blocked(tmp_path):
     with pytest.raises(ToolError) as error:
         guard.verify_plan("draft", plan["plan_id"])
     assert error.value.code == "DRAFT_CHANGED"
+
+
+def test_ledger_bound_plan_rejects_new_revision(tmp_path):
+    from opencti_mcp.infrastructure.workflow_store import WorkflowStore
+    store = WorkflowStore(str(tmp_path / "workflow.db"), "tenant")
+    ledger = {"policy_version": "min-obr-score-v1", "label": "min_obr", "reconcile_decisions": []}
+    store.save_decision_ledger("draft", 0, ledger)
+    plan = store.save_plan("draft", {"ready": True, "snapshot_digest": "old",
+                                    "decision_revision": 1, "require_no_notes": True,
+                                    "decisions": [], "excluded": [], "reviewed_changes": {}, "label": "min_obr"})
+    store.approve("draft", plan["plan_id"], "old", "operator")
+    store.save_decision_ledger("draft", 1, ledger)
+    guard = DraftPublicationService(Mock(), store)
+    with pytest.raises(ToolError) as error:
+        guard.verify_plan("draft", plan["plan_id"])
+    assert error.value.code == "LEDGER_CONFLICT"

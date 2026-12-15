@@ -78,18 +78,22 @@ class DraftWorkflowService:
         unique = {(row["type"], row["value"]): row for row in exclusions}
         result = DraftPublicationService(self.factory, self.store).evaluate(
             draft_id, decisions, list(unique.values()), reviewed_changes, ledger["label"],
-            require_no_notes=ledger["policy_version"] == "min-obr-score-v1")
+            require_no_notes=ledger["policy_version"] == "min-obr-score-v1", decision_revision=revision)
         self.ledger(draft_id, revision)
-        # The existing publication evaluator is not proof of PDF coverage.
-        jobs = self.store.jobs(draft_id)
-        expected = {item["observable_id"] for item in ledger["items"]}
-        if any(job["observable_id"] not in expected for job in jobs):
-            result["blockers"].append("UNACCOUNTED_ENRICHMENT_JOB")
-        result["ready"] = not result["blockers"]
         return {**result, "decision_revision": revision,
                 "classification_policy": ledger["policy_version"],
                 "limits": ["Reviewed change digests bind content, not human approval.",
                            "Source and infrastructure assessments are caller-supplied."]}
+
+    def prepare_publication(self, draft_id, revision, excluded=None, reviewed_changes=None,
+                            dry_run=True, snapshot_digest=None):
+        result = self.reconcile(draft_id, revision, excluded, reviewed_changes)
+        if dry_run:
+            return result
+        if not result["ready"] or not snapshot_digest or result["snapshot_digest"] != snapshot_digest:
+            raise ToolError("PUBLICATION_BLOCKED", "Use a current successful reconciliation snapshot")
+        self.ledger(draft_id, revision)
+        return self.store.save_plan(draft_id, result)
 
     def report(self, draft_id, revision, offset=0, limit=100):
         if not 0 <= offset <= 5000 or not 1 <= limit <= 100:

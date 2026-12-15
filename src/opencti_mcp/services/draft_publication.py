@@ -91,10 +91,17 @@ class DraftPublicationService:
             rows.extend({"section": section, **row} for row in section_rows)
         return {"workspace": workspace, "rows": rows}
 
-    def evaluate(self, draft_id, decisions, excluded=None, reviewed_changes=None, label="min_obr", *, require_no_notes=False):
+    def evaluate(self, draft_id, decisions, excluded=None, reviewed_changes=None, label="min_obr", *, require_no_notes=False, decision_revision=None):
         # Import locally to avoid circular registration dependencies.
         from opencti_mcp.services.write import WriteService
 
+        ledger = None
+        if decision_revision is not None:
+            ledger = self.store.decision_ledger(draft_id)
+            if ledger["revision"] != decision_revision or canonical(ledger["reconcile_decisions"]) != canonical(decisions) or ledger["label"] != label:
+                raise ToolError("LEDGER_CONFLICT", "Use the latest saved decision revision")
+            if ledger["policy_version"] == "min-obr-score-v1":
+                require_no_notes = True
         snapshot = self.snapshot(draft_id)
         workspace, rows = snapshot["workspace"], snapshot["rows"]
         blockers = []
@@ -177,13 +184,17 @@ class DraftPublicationService:
                 raise ToolError("INVALID_DECISION", "Unknown decision")
 
         jobs = self.store.jobs(draft_id)
+        if ledger is not None:
+            expected_ids = {item["observable_id"] for item in ledger["items"]}
+            if any(job["observable_id"] not in expected_ids for job in jobs):
+                blockers.append("UNACCOUNTED_ENRICHMENT_JOB")
         client = self.factory.create()
         work_checks = []
         for job in jobs:
             if not job.get("work_id"):
                 blockers.append("UNCONFIRMED_SUBMISSION:" + job["job_id"])
                 continue
-            result = summarize_work(client, job["work_id"], draft_id, job, True, self.store)
+            result = summarize_work(client, job["work_id"], draft_id, job, not require_no_notes, self.store)
             work_checks.append({key: result.get(key) for key in (
                 "work_id", "status", "work_identity_verified", "provider_verdict",
                 "attribution_status", "evidence_ids", "provider_status", "receipt_id")})
@@ -200,11 +211,20 @@ class DraftPublicationService:
                    "change_digests": change_digests, "work_checks": work_checks,
                    "collisions": collisions, "blockers": blockers,
                    "ready": not blockers}
+        binding = {}
+        if ledger is not None:
+            if self.store.decision_ledger(draft_id)["revision"] != decision_revision:
+                raise ToolError("LEDGER_CONFLICT", "Decision ledger changed during evaluation")
+            binding.update(decision_revision=decision_revision, classification_policy=ledger["policy_version"],
+                           ledger_digest=digest(canonical(ledger)))
+        if require_no_notes:
+            binding["require_no_notes"] = True
+        payload.update(binding)
         payload["snapshot_digest"] = digest(canonical({
             "snapshot": snapshot, "decisions": decisions, "excluded": excluded or [],
             "reviewed_changes": reviewed_changes, "label": label,
             "work_checks": work_checks, "collisions": collisions,
-            "policy_version": POLICY_VERSION,
+            "policy_version": POLICY_VERSION, **binding,
         }))
         return payload
 
@@ -218,8 +238,13 @@ class DraftPublicationService:
         plan = self.store.plan(draft_id, plan_id)
         if not plan["ready"] or not plan["approval"]:
             raise ToolError("PUBLICATION_BLOCKED", "Plan is blocked or lacks trusted approval")
+        options = {}
+        if plan.get("decision_revision") is not None:
+            options["decision_revision"] = plan["decision_revision"]
+        if plan.get("require_no_notes"):
+            options["require_no_notes"] = True
         current = self.evaluate(draft_id, plan["decisions"], plan["excluded"],
-                                plan["reviewed_changes"], plan["label"])
+                                plan["reviewed_changes"], plan["label"], **options)
         if not current["ready"]:
             raise ToolError("PUBLICATION_BLOCKED", "Current publication checks failed")
         if current["snapshot_digest"] != plan["snapshot_digest"]:

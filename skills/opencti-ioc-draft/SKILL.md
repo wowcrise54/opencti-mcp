@@ -77,6 +77,6 @@ Use generate_draft_report for all pages of the saved staged-candidate report; su
 
 ## 6. Publish only after separate authorization
 
-Re-read the latest ledger and draft; require unchanged reported state and successful reconciliation/hash checks. Prepare publication plan with individually reviewed change digests. If strict guard is enabled, require independent operator approval and the plan ID. Never treat a digest or confirm=true as user approval.
+Re-read the latest ledger and draft; require unchanged reported state and successful reconciliation/hash checks. Use prepare_draft_ledger_publication with the same decision_revision, exclusions, reviewed change digests and successful reconciliation snapshot_digest. If strict guard is enabled, require independent operator approval and the plan ID. Never treat a digest or confirm=true as user approval.
 
 Preview commit_draft, then submit once, save data.work.id and poll get_work_status. Verify validated status and verify_draft_publication in batches <=100 with exact identity, expected score, label and marking. Report partial errors; never repair main automatically. Do not commit if any required gate is unresolved.

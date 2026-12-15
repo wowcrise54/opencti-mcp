@@ -910,6 +910,24 @@ def register_draft_write_tools(mcp: MCPServer, service: WriteService) -> None:
 
 
     @mcp.tool()
+    def prepare_draft_ledger_publication(
+        draft_id: str, decision_revision: int,
+        excluded: list[IoCInput] | None = None,
+        reviewed_changes: dict[str, str] | None = None,
+        dry_run: bool = True, confirm: bool = False,
+        snapshot_digest: str | None = None,
+    ) -> dict:
+        """Prepare a plan bound to the latest ledger revision and successful reconciliation."""
+        from opencti_mcp.services.draft_workflow import DraftWorkflowService
+        def operation():
+            service._authorize(dry_run, confirm)
+            return {"data": DraftWorkflowService(service.factory, service.workflow_store).prepare_publication(
+                text_arg(draft_id, "draft_id", 128), decision_revision,
+                [{"type": i.observable_type, "value": i.value} for i in excluded or []],
+                reviewed_changes, dry_run, snapshot_digest)}
+        return execute(operation)
+
+    @mcp.tool()
     def prepare_draft_publication(
         draft_id: str, decisions: list[DraftDecision],
         excluded: list[IoCInput] | None = None,
