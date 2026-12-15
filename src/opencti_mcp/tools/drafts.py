@@ -741,14 +741,15 @@ def register_draft_write_tools(mcp: MCPServer, service: WriteService) -> None:
     def classify_ioc_draft(
         draft_id: str, candidates: list[ClassificationCandidate], connector_id: str,
         expected_revision: int = 0, dry_run: bool = True, confirm: bool = False,
+        policy_version: Literal["min-obr-v1", "min-obr-score-v1"] = "min-obr-v1",
     ) -> dict:
-        """Classify staged candidates from live state and signed evidence; persist on confirmed execution."""
+        """Classify staged candidates using the selected policy; persist on confirmed execution."""
         from opencti_mcp.services.draft_classification import DraftClassificationService
         def operation():
             service._authorize(dry_run, confirm)
             return {"data": DraftClassificationService(service.factory, service.workflow_store).classify(
                 service._validate_id(draft_id), [c.model_dump() for c in candidates],
-                service._validate_id(connector_id), expected_revision, dry_run)}
+                service._validate_id(connector_id), expected_revision, dry_run, policy_version=policy_version)}
         return execute(operation)
 
     @mcp.tool()
