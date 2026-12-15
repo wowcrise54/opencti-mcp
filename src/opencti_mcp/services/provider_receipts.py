@@ -62,8 +62,12 @@ def verify_receipt(token, job, key):
     fields = {"schema", "work_id", "draft_id", "observable_id", "connector_id", "observable_type",
               "query_type", "query_digest", "provider_status", "raw_provider_verdict",
               "provider_verdict", "generated_note_ids"}
-    if not isinstance(row, dict) or set(row) != fields or type(row["schema"]) is not int or row["schema"] != 1:
+    if not isinstance(row, dict) or type(row.get("schema")) is not int or row["schema"] not in {1, 2}:
         raise ValueError("Unsupported receipt schema")
+    if row["schema"] == 2:
+        fields.add("artifacts")
+    if set(row) != fields:
+        raise ValueError("Unsupported receipt fields")
     for field in ("work_id", "draft_id", "observable_id", "connector_id"):
         if not isinstance(job.get(field), str) or not job[field] or row[field] != job[field]:
             raise ValueError("Receipt identity mismatch")
@@ -84,6 +88,8 @@ def verify_receipt(token, job, key):
         not isinstance(note, str) or not note.startswith("note--") or len(note) > 128 for note in notes
     ) or len(set(notes)) != len(notes) or (status == "no_report" and notes):
         raise ValueError("Invalid generated Note references")
+    if row["schema"] == 2:
+        validate_artifacts(row)
     return {**row, "value": job["value"], "receipt_id": "sha256:" + hashlib.sha256(token.encode()).hexdigest(),
             "signed_receipt": token, "evidence_ids": []}
 
@@ -113,3 +119,38 @@ def resolve_receipt(work, job):
     if stored:
         return stored, "trusted_connector_receipt"
     return None, None
+
+
+def validate_artifacts(row):
+    """Signed manifest describes emitted objects, not successful imports."""
+    artifacts = row["artifacts"]
+    if not isinstance(artifacts, list) or len(artifacts) > 40:
+        raise ValueError("Invalid artifact manifest")
+    ids, notes = set(), set()
+    for item in artifacts:
+        if not isinstance(item, dict):
+            raise ValueError("Invalid artifact")
+        kind = item.get("type")
+        fields = {"type", "id", "author_ref"}
+        if kind == "note":
+            fields |= {"marker", "content_sha256", "object_refs"}
+        elif kind == "relationship":
+            fields |= {"source_ref", "target_ref", "relationship_type"}
+        else:
+            raise ValueError("Unsupported artifact")
+        if set(item) != fields or any(not isinstance(item.get(k), str) or not item[k] or len(item[k]) > 256
+                                      for k in fields - {"object_refs"}):
+            raise ValueError("Invalid artifact fields")
+        if not item["id"].startswith(kind + "--") or item["id"] in ids:
+            raise ValueError("Invalid artifact identity")
+        ids.add(item["id"])
+        if not item["author_ref"].startswith("identity--"):
+            raise ValueError("Invalid artifact author")
+        if kind == "note":
+            notes.add(item["id"])
+            if not re.fullmatch(r"[a-f0-9]{64}", item["content_sha256"]) or not re.fullmatch(r"[a-f0-9]{32}", item["marker"]):
+                raise ValueError("Invalid note marker")
+            if not isinstance(item["object_refs"], list) or len(item["object_refs"]) != 1 or not isinstance(item["object_refs"][0], str):
+                raise ValueError("Invalid note target")
+    if notes != set(row["generated_note_ids"]) or (row["provider_status"] == "no_report" and artifacts):
+        raise ValueError("Manifest conflicts with provider receipt")

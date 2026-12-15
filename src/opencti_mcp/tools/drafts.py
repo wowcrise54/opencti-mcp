@@ -445,6 +445,20 @@ def register_draft_tools(mcp: MCPServer, factory) -> None:
         return execute(operation)
 
     @mcp.tool()
+    def get_draft_relationships(draft_id: str, limit: int = 100, cursor: str | None = None) -> dict:
+        """Read draft relationship endpoints directly, without main-context lookups."""
+        from opencti_mcp.services.draft_inventory import DraftInventory
+        return execute(lambda: DraftInventory(factory).page(
+            text_arg(draft_id, "draft_id", 128), "relationship", limit, cursor, True))
+
+    @mcp.tool()
+    def audit_draft_evidence(draft_id: str) -> dict:
+        """Match signed current-work artifacts against imported Notes and relationships."""
+        from opencti_mcp.services.draft_evidence import DraftEvidenceService
+        return execute(lambda: {"data": DraftEvidenceService(
+            factory, WorkflowStore.from_factory(factory)).inspect(text_arg(draft_id, "draft_id", 128))})
+
+    @mcp.tool()
     def check_draft_hash_collisions(draft_id: str) -> dict:
         """Inspect all file identity conflicts without changing OpenCTI."""
         from opencti_mcp.services.hash_collisions import HashCollisionService
