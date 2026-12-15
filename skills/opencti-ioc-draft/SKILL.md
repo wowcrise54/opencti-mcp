@@ -1,7 +1,7 @@
 ---
 name: opencti-ioc-draft
 description: Create reviewed OpenCTI IoC drafts from documents using score-only classification and no connector Notes.
-version: 2.0.0
+version: 2.1.0
 author: wowcrise54
 ---
 
@@ -63,7 +63,7 @@ Present one consolidated REVIEW queue. Record explicit user exceptions through r
 
 ## 4. Apply decisions and clean draft
 
-Use only the current server ledger's label_ids and remove_items. Apply bulk_add_draft_labels and bulk_remove_draft_entities with decision_revision, preview_digest and stable idempotency keys; batches <=100. Verify each readback. Do not relabel REVIEW/REMOVE objects. Do not retry update_linked removal; audit its remaining links.
+Use apply_draft_decisions with the latest decision_revision, preview_digest and stable idempotency key. Require applied=true; on a partial or unknown result inspect state. Do not retry update_linked removal; audit its remaining links. Use get_draft_workflow_status for a concise progress check.
 
 Notes are unwanted. With KASPERSKY_CREATE_NOTE=false no new connector Notes should appear. If they do, report the configuration mismatch. Revert only current-run connector-generated Note create changes identified in the draft, in separate explicit bulk batches without decision_revision. Never delete a main-context Note or blindly remove Note updates/deletes. Re-read until no active Note changes remain; unresolved Note changes block publication. Do not analyze Note content for classification.
 
@@ -71,9 +71,9 @@ Audit all other changes using get_draft_entities, get_draft_relationships and ge
 
 ## 5. Reconcile and report
 
-Run check_draft_hash_collisions. Reconcile via reconcile_ioc_draft using the latest server ledger's reconcile_decisions, expected standard IDs, scores, markings, exclusions and individually reviewed accepted_change_ids. Require ready=true, zero active Note changes, zero pending/unknown work or mutations, no unexpected deletes or unresolved artifacts. Re-run checks after each decision change.
+Use reconcile_draft_ledger with the latest decision_revision, exact exclusions and individually reviewed change digests. It checks metadata and hash collisions. Require ready=true, zero active Note changes, zero pending/unknown work or mutations, no unexpected deletes or unresolved artifacts. Re-run checks after each decision change.
 
-Deliver a concise summary plus accessible complete candidate report: source coverage, staged/retained/removed/review counts, work outcomes, score before/after, label/marking, decisions, unsupported values, cleanup results, blockers and draft ID. Include no provider-verdict analysis. End with the draft open unless publication was explicitly authorized after report delivery.
+Use generate_draft_report for all pages of the saved staged-candidate report; supplement it with original source coverage and unstaged candidates. Deliver a concise summary plus accessible complete candidate report: source coverage, staged/retained/removed/review counts, work outcomes, score before/after, label/marking, decisions, unsupported values, cleanup results, blockers and draft ID. Include no provider-verdict analysis. End with the draft open unless publication was explicitly authorized after report delivery.
 
 ## 6. Publish only after separate authorization
 

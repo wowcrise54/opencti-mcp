@@ -91,7 +91,7 @@ class DraftPublicationService:
             rows.extend({"section": section, **row} for row in section_rows)
         return {"workspace": workspace, "rows": rows}
 
-    def evaluate(self, draft_id, decisions, excluded=None, reviewed_changes=None, label="min_obr"):
+    def evaluate(self, draft_id, decisions, excluded=None, reviewed_changes=None, label="min_obr", *, require_no_notes=False):
         # Import locally to avoid circular registration dependencies.
         from opencti_mcp.services.write import WriteService
 
@@ -126,6 +126,8 @@ class DraftPublicationService:
                 blockers.append("UNKNOWN_OPERATION:" + row["id"])
                 continue
             kind = row["entity_type"]
+            if require_no_notes and kind == "Note" and op in {"create", "update"}:
+                blockers.append("UNEXPECTED_NOTE_CHANGE:" + row["id"])
             values = [row.get("observable_value")]
             if kind == "StixFile":
                 values = [h["hash"] for h in row.get("hashes") or []

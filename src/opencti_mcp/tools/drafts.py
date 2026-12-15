@@ -468,6 +468,34 @@ def register_draft_tools(mcp: MCPServer, factory) -> None:
         return execute(operation)
 
     @mcp.tool()
+    def get_draft_workflow_status(draft_id: str) -> dict:
+        """Read draft inventory, work progress and latest saved decision revision."""
+        from opencti_mcp.services.draft_workflow import DraftWorkflowService
+        return execute(lambda: {"data": DraftWorkflowService(factory, WorkflowStore.from_factory(factory)).status(
+            text_arg(draft_id, "draft_id", 128))})
+
+    @mcp.tool()
+    def reconcile_draft_ledger(
+        draft_id: str, decision_revision: int,
+        excluded: list[IoCInput] | None = None,
+        reviewed_changes: dict[str, str] | None = None,
+    ) -> dict:
+        """Run complete publication prechecks directly from the latest saved decision revision."""
+        from opencti_mcp.services.draft_workflow import DraftWorkflowService
+        return execute(lambda: {"data": DraftWorkflowService(factory, WorkflowStore.from_factory(factory)).reconcile(
+            text_arg(draft_id, "draft_id", 128), decision_revision,
+            [{"type": i.observable_type, "value": i.value} for i in excluded or []], reviewed_changes)})
+
+    @mcp.tool()
+    def generate_draft_report(
+        draft_id: str, decision_revision: int, offset: int = 0, limit: int = 100,
+    ) -> dict:
+        """Return paginated structured report rows from the saved ledger and current draft state."""
+        from opencti_mcp.services.draft_workflow import DraftWorkflowService
+        return execute(lambda: {"data": DraftWorkflowService(factory, WorkflowStore.from_factory(factory)).report(
+            text_arg(draft_id, "draft_id", 128), decision_revision, offset, limit)})
+
+    @mcp.tool()
     def get_draft_decision_ledger(draft_id: str, revision: int | None = None) -> dict:
         """Retrieve an immutable decision revision and its mutation/reconciliation sets."""
         from opencti_mcp.services.draft_inventory import DraftInventory
@@ -765,6 +793,16 @@ def register_draft_write_tools(mcp: MCPServer, service: WriteService) -> None:
                 service._validate_id(draft_id), expected_revision, [c.model_dump() for c in changes],
                 authorization_reference, dry_run)}
         return execute(operation)
+
+    @mcp.tool()
+    def apply_draft_decisions(
+        draft_id: str, decision_revision: int, dry_run: bool = True, confirm: bool = False,
+        idempotency_key: str | None = None, preview_digest: str | None = None,
+    ) -> dict:
+        """Apply the latest ledger revision in bounded batches; never infer or remove artifacts."""
+        from opencti_mcp.services.draft_workflow import DraftDecisionApplier
+        return execute(lambda: {"data": DraftDecisionApplier(service).run(
+            draft_id, decision_revision, dry_run, confirm, idempotency_key, preview_digest)})
 
     @mcp.tool()
     def bulk_add_draft_labels(
