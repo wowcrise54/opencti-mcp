@@ -47,6 +47,12 @@ class WorkflowStore:
                     expires REAL NOT NULL, approval TEXT,
                     PRIMARY KEY(namespace, plan_id)
                 );
+                CREATE TABLE IF NOT EXISTS workflow_decision_ledgers_v1 (
+                    namespace TEXT NOT NULL, draft_id TEXT NOT NULL,
+                    revision INTEGER NOT NULL, payload TEXT NOT NULL,
+                    created_at REAL NOT NULL,
+                    PRIMARY KEY(namespace, draft_id, revision)
+                );
                 CREATE TABLE IF NOT EXISTS workflow_commits_v1 (
                     namespace TEXT NOT NULL, draft_id TEXT NOT NULL,
                     plan_id TEXT NOT NULL, result TEXT,
@@ -229,3 +235,38 @@ class WorkflowStore:
             db.execute("""
                 UPDATE workflow_commits_v1 SET result=? WHERE namespace=? AND draft_id=?
             """, (canonical_json(result), self.namespace, draft_id))
+
+
+    def decision_ledger(self, draft_id, revision=None):
+        with self.transaction() as db:
+            if revision is None:
+                row = db.execute("""
+                    SELECT revision,payload FROM workflow_decision_ledgers_v1
+                    WHERE namespace=? AND draft_id=? ORDER BY revision DESC LIMIT 1
+                """, (self.namespace, draft_id)).fetchone()
+            else:
+                row = db.execute("""
+                    SELECT revision,payload FROM workflow_decision_ledgers_v1
+                    WHERE namespace=? AND draft_id=? AND revision=?
+                """, (self.namespace, draft_id, revision)).fetchone()
+        if row is None:
+            raise ToolError("LEDGER_NOT_FOUND", "Decision ledger revision is unavailable")
+        return {"revision": row["revision"], **json.loads(row["payload"])}
+
+    def save_decision_ledger(self, draft_id, expected_revision, payload):
+        """Append a revision with compare-and-set; never overwrite history."""
+        if type(expected_revision) is not int or expected_revision < 0:
+            raise ToolError("INVALID_ARGUMENT", "Expected a nonnegative ledger revision")
+        with self.transaction() as db:
+            current = db.execute("""
+                SELECT COALESCE(MAX(revision),0) FROM workflow_decision_ledgers_v1
+                WHERE namespace=? AND draft_id=?
+            """, (self.namespace, draft_id)).fetchone()[0]
+            if current != expected_revision:
+                raise ToolError("LEDGER_CONFLICT", "Decision ledger has changed; retrieve current revision")
+            revision = current + 1
+            db.execute("""
+                INSERT INTO workflow_decision_ledgers_v1(namespace,draft_id,revision,payload,created_at)
+                VALUES (?,?,?,?,?)
+            """, (self.namespace, draft_id, revision, canonical_json(payload), time()))
+        return {"revision": revision, **payload}

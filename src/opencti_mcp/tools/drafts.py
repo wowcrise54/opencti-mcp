@@ -58,6 +58,24 @@ class DraftDecision(ExpectedObservable):
     decision: Literal["keep", "keep_without_label", "remove", "review"]
 
 
+class ClassificationCandidate(BaseModel):
+    candidate_id: str
+    observable_id: str
+    type: str
+    value: str
+    source_validated: bool
+    infrastructure_risk: Literal["clear", "risk", "unknown"] = "unknown"
+    excluded: bool = False
+    non_ioc: bool = False
+    conflicting_evidence: bool = False
+
+
+class ClassificationOverride(BaseModel):
+    candidate_id: str
+    decision: Literal["keep", "keep_without_label", "remove", "review"]
+    reason: str
+
+
 class DraftChangeInput(BaseModel):
     id: str
     kind: Literal["entity", "relationship", "sighting"] = "entity"
@@ -450,6 +468,19 @@ def register_draft_tools(mcp: MCPServer, factory) -> None:
         return execute(operation)
 
     @mcp.tool()
+    def get_draft_decision_ledger(draft_id: str, revision: int | None = None) -> dict:
+        """Retrieve an immutable decision revision and its mutation/reconciliation sets."""
+        from opencti_mcp.services.draft_inventory import DraftInventory
+        def operation():
+            workspace = text_arg(draft_id, "draft_id", 128)
+            DraftInventory(factory).workspace(workspace)
+            store = WorkflowStore.from_factory(factory)
+            if store is None:
+                raise ToolError("WORKFLOW_STORE_REQUIRED", "Configure a persistent workflow database")
+            return {"data": store.decision_ledger(workspace, revision)}
+        return execute(operation)
+
+    @mcp.tool()
     def get_draft_relationships(draft_id: str, limit: int = 100, cursor: str | None = None) -> dict:
         """Read draft relationship endpoints directly, without main-context lookups."""
         from opencti_mcp.services.draft_inventory import DraftInventory
@@ -705,6 +736,34 @@ def register_draft_write_tools(mcp: MCPServer, service: WriteService) -> None:
         return execute(lambda: {"data": service.add_entities_to_draft(
             draft_id, entity_ids, container_id, dry_run, confirm,
         )})
+
+    @mcp.tool()
+    def classify_ioc_draft(
+        draft_id: str, candidates: list[ClassificationCandidate], connector_id: str,
+        expected_revision: int = 0, dry_run: bool = True, confirm: bool = False,
+    ) -> dict:
+        """Classify staged candidates from live state and signed evidence; persist on confirmed execution."""
+        from opencti_mcp.services.draft_classification import DraftClassificationService
+        def operation():
+            service._authorize(dry_run, confirm)
+            return {"data": DraftClassificationService(service.factory, service.workflow_store).classify(
+                service._validate_id(draft_id), [c.model_dump() for c in candidates],
+                service._validate_id(connector_id), expected_revision, dry_run)}
+        return execute(operation)
+
+    @mcp.tool()
+    def revise_draft_decisions(
+        draft_id: str, expected_revision: int, changes: list[ClassificationOverride],
+        authorization_reference: str, dry_run: bool = True, confirm: bool = False,
+    ) -> dict:
+        """Record explicit caller-supplied decisions in a new revision, not trusted human approval."""
+        from opencti_mcp.services.draft_classification import DraftClassificationService
+        def operation():
+            service._authorize(dry_run, confirm)
+            return {"data": DraftClassificationService(service.factory, service.workflow_store).revise(
+                service._validate_id(draft_id), expected_revision, [c.model_dump() for c in changes],
+                authorization_reference, dry_run)}
+        return execute(operation)
 
     @mcp.tool()
     def bulk_add_draft_labels(
