@@ -18,3 +18,14 @@ jobs:
           cache: pip
       - run: python -m pip install -e ".[dev]"
       - run: python -m pytest -q
+
+  docker-storage:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -t opencti-mcp-storage-test .
+      - name: Verify SQLite storage as the non-root runtime user
+        run: |
+          docker volume create opencti-mcp-test-state
+          trap 'docker volume rm opencti-mcp-test-state' EXIT
+          docker run --rm -v opencti-mcp-test-state:/data --entrypoint python opencti-mcp-storage-test -c 'import os; from opencti_mcp.infrastructure.workflow_store import WorkflowStore; from opencti_mcp.core.idempotency import PersistentIdempotencyStore; assert os.getuid() == 65532; WorkflowStore("/data/workflow.sqlite3", "test"); store = PersistentIdempotencyStore("/data/idempotency.sqlite3", "test"); assert store.run("test", "key", (), lambda: {"ok": True}) == {"ok": True}'

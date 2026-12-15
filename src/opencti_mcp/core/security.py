@@ -11,7 +11,7 @@ from opencti_mcp.infrastructure.concurrency import RequestConcurrency
 _ACCESS = {"read": 0, "write": 1, "destructive": 2, "admin": 3, "full": 3}
 _DESTRUCTIVE = {
     "delete_entities", "delete_entitites", "delete_relationship", "discard_draft",
-    "remove_draft_entity", "remove_label", "bulk_remove_labels", "merge_entities",
+    "remove_draft_entity", "bulk_remove_draft_entities", "apply_draft_decisions", "remove_label", "bulk_remove_labels", "merge_entities",
     "revoke_indicator", "commit_draft", "mark_false_positive", "remove_objects_from_container",
 }
 _ADMIN = {

@@ -77,17 +77,31 @@ class WriteService:
         self.factory = factory
         self.policy = policy or WritePolicy()
         path = os.getenv("OPENCTI_MCP_IDEMPOTENCY_DB")
+        from opencti_mcp.infrastructure.workflow_store import WorkflowStore
+        self.workflow_store = WorkflowStore.from_factory(factory)
         self.idempotency = IdempotencyStore()
         if path:
             settings = factory.settings
             namespace = hashlib.sha256(f"{settings.url}\0{settings.token}".encode()).hexdigest()
             self.idempotency = PersistentIdempotencyStore(path, namespace)
 
-    def commit_draft(self, draft_id: str, dry_run: bool, confirm: bool) -> dict:
+    def commit_draft(self, draft_id: str, dry_run: bool, confirm: bool,
+                     publication_plan_id: str | None = None) -> dict:
         draft_id = self._validate_id(draft_id)
         self._authorize(dry_run, confirm)
+        from opencti_mcp.services.draft_publication import DraftPublicationService, strict_publication
+        guard = None
+        if strict_publication():
+            guard = DraftPublicationService(self.factory, self.workflow_store)
+            if not dry_run:
+                previous = self.workflow_store.existing_commit(draft_id)
+                if previous is not None:
+                    return previous
+            if not publication_plan_id:
+                raise ToolError("PUBLICATION_PLAN_REQUIRED", "Prepare and approve a publication plan")
+            guard.verify_plan(draft_id, publication_plan_id)
         if dry_run:
-            return {"status": "dry_run", "draft_id": draft_id}
+            return {"status": "dry_run", "draft_id": draft_id, "strict_guard_checked": guard is not None}
         api = self.factory.create()
         state = api.query("""
             query CheckPublication($id: String!) {
@@ -126,6 +140,14 @@ class WriteService:
                 raise ToolError("UNCONFIRMED", "OpenCTI did not return a validation job")
             return {"status": "submitted", "draft_id": workspace["id"], "work": work}
 
+        if guard is not None:
+            # Recheck after the legacy platform readiness checks. This cannot
+            # eliminate races with OpenCTI UI or other upstream clients.
+            guard.verify_plan(draft_id, publication_plan_id)
+            self.workflow_store.claim_commit(draft_id, publication_plan_id)
+            result = submit()
+            self.workflow_store.finish_commit(draft_id, result)
+            return result
         return self.idempotency.run("commit_draft", workspace["id"], (), submit)
 
     def discard_draft(self, draft_id: str, dry_run: bool, confirm: bool) -> dict:
@@ -200,7 +222,9 @@ class WriteService:
                   draftWorkspaceEntities(draftId: $draft, first: 100, after: $after) {
                     pageInfo { hasNextPage endCursor }
                     edges { node { id entity_type draftVersion { draft_operation }
-                      ... on StixCyberObservable { observableId: id observable_value }
+                      ... on StixCyberObservable { observableId: id observable_value x_opencti_score }
+                       ... on StixFile { hashes { algorithm hash } }
+                       standard_id
                     } }
                   }
                 }
@@ -241,6 +265,8 @@ class WriteService:
 
         items = [{"observable_id": node["id"], "type": node["entity_type"],
                   "value": node.get("observable_value"), "connector_id": by_type[node["entity_type"]],
+                  "score_before": node.get("x_opencti_score"), "standard_id": node.get("standard_id"),
+                  "hashes_before": node.get("hashes") or [],
                   "status": "planned" if by_type[node["entity_type"]] else "unsupported"}
                  for node in selected.values()]
         planned = sum(item["status"] == "planned" for item in items)
@@ -250,6 +276,15 @@ class WriteService:
             for item in items:
                 if item["status"] != "planned":
                     continue
+                job_id = None
+                if self.workflow_store:
+                    job, created = self.workflow_store.reserve_job(draft_id, item)
+                    job_id = job["job_id"]
+                    item["job_id"] = job_id
+                    if not created:
+                        item.update(status="queued" if job.get("work_id") else "unconfirmed",
+                                    work_id=job.get("work_id"), replayed=True)
+                        continue
                 try:
                     data = self._draft_graphql(draft_id, """
                         mutation ($id: ID!, $connector: ID!) {
@@ -257,6 +292,8 @@ class WriteService:
                         }
                     """, {"id": item["observable_id"], "connector": item["connector_id"]})
                     work = (data.get("stixCoreObjectEdit") or {}).get("askEnrichment") or {}
+                    if self.workflow_store:
+                        self.workflow_store.finish_submission(job_id, work.get("id"))
                     if work.get("id"):
                         item.update(status="queued", work_id=work["id"])
                     else:

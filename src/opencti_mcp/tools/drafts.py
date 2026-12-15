@@ -5,7 +5,7 @@ import json
 from typing import TYPE_CHECKING, Literal
 from uuid import uuid4
 
-from pydantic import Field
+from pydantic import BaseModel, Field
 
 if TYPE_CHECKING:
     from mcp.server import MCPServer
@@ -14,7 +14,8 @@ if TYPE_CHECKING:
 from opencti_mcp.core.common import ToolError, execute, text_arg, validate_page
 from opencti_mcp.core.pagination import relay_page
 from opencti_mcp.services.intelligence import IntelligenceService
-from opencti_mcp.tools.platform import read_work
+from opencti_mcp.services.draft_enrichment import summarize_work
+from opencti_mcp.infrastructure.workflow_store import WorkflowStore
 from opencti_mcp.tools.read import IoCInput
 
 _FIELDS = "id name description draft_status created_at processingCount"
@@ -54,7 +55,30 @@ class ExpectedObservable(IoCInput):
 
 
 class DraftDecision(ExpectedObservable):
-    decision: Literal["keep", "remove", "review"]
+    decision: Literal["keep", "keep_without_label", "remove", "review"]
+
+
+class ClassificationCandidate(BaseModel):
+    candidate_id: str
+    observable_id: str
+    type: str
+    value: str
+    source_validated: bool
+    infrastructure_risk: Literal["clear", "risk", "unknown"] = "unknown"
+    excluded: bool = False
+    non_ioc: bool = False
+    conflicting_evidence: bool = False
+
+
+class ClassificationOverride(BaseModel):
+    candidate_id: str
+    decision: Literal["keep", "keep_without_label", "remove", "review"]
+    reason: str
+
+
+class DraftChangeInput(BaseModel):
+    id: str
+    kind: Literal["entity", "relationship", "sighting"] = "entity"
 
 
 class DraftStageItem(IoCInput):
@@ -370,42 +394,140 @@ def register_draft_tools(mcp: MCPServer, factory) -> None:
         draft_id: str, work_ids: list[str] | None = None,
         limit: int = 25, cursor: str | None = None,
         include_changes: bool = True, include_evidence: bool = False,
+        work_cursor: str | None = None,
     ) -> dict:
         """Check up to 100 works. Skip draft pages for polling. Request raw work evidence for attribution."""
         def operation():
             workspace = text_arg(draft_id, "draft_id", 128)
             if len(work_ids or []) > 100:
                 raise ToolError("INVALID_ARGUMENT", "Expected at most 100 work IDs")
-            ids = dict.fromkeys(text_arg(work_id, "work_id", 512) for work_id in work_ids or [])
+            ids = list(dict.fromkeys(text_arg(work_id, "work_id", 512) for work_id in work_ids or []))
+            store = WorkflowStore.from_factory(factory)
+            recorded = store.jobs(workspace) if store else []
+            by_work = {job["work_id"]: job for job in recorded if job.get("work_id")}
+            unresolved = [job for job in recorded if not job.get("work_id")]
+            if work_ids is None and store:
+                ids = list(by_work)
+            if work_ids is not None and store and any(work_id not in by_work for work_id in ids):
+                raise ToolError("UNKNOWN_WORK", "Requested work does not belong to this recorded draft")
+            # Automatic retrieval is paginated independently from draft changes.
+            offset = 0
+            if work_ids is None and store and work_cursor is not None:
+                if not work_cursor.isascii() or not work_cursor.isdigit():
+                    raise ToolError("INVALID_ARGUMENT", "Invalid work cursor")
+                offset = int(work_cursor)
+                if offset > len(ids):
+                    raise ToolError("INVALID_ARGUMENT", "Invalid work cursor")
+            total = len(ids)
+            if work_ids is None and store:
+                ids = ids[offset:offset + 100]
             draft, changes = {"data": None}, {"data": None, "pagination": None}
+            section_errors = {}
             if include_changes:
                 draft = get_draft_workspaces(workspace)
                 if not draft["success"]:
-                    raise ToolError(draft["error"]["code"], draft["error"]["message"])
+                    section_errors["draft"] = draft["error"]
                 changes = get_draft_entities(workspace, limit=limit, cursor=cursor)
                 if not changes["success"]:
-                    raise ToolError(changes["error"]["code"], changes["error"]["message"])
+                    section_errors["changes"] = changes["error"]
             jobs = []
             if ids:
                 client = factory.create()
                 for work_id in ids:
-                    result = execute(lambda: read_work(client, work_id, include_evidence=include_evidence))
-                    work = result["data"] or {}
-                    status = work.get("status")
-                    if status == "complete" and work.get("errors"):
-                        status = "complete_with_errors"
-                    jobs.append({"work_id": work_id, "work": result["data"], "error": result["error"],
-                                 "status": status or "unconfirmed",
-                                 "draft_context_matches": (work["draft_context"] == workspace
-                                                           if work.get("draft_context") else None)})
+                    jobs.append(summarize_work(client, work_id, workspace, by_work.get(work_id), include_evidence, store))
+            if include_evidence and recorded:
+                # Read only one explicitly scoped object per job. Missing score is not zero.
+                from opencti_mcp.infrastructure.graphql import draft_graphql
+                for item in jobs:
+                    if not item.get("observable_id"):
+                        continue
+                    result = execute(lambda: {"data": draft_graphql(factory.settings, workspace, """
+                        query EvidenceTarget($id: String!) {
+                            stixCoreObject(id: $id) {
+                                id draftVersion { draft_operation }
+                                ... on StixCyberObservable { x_opencti_score }
+                            }
+                        }
+                    """, {"id": item["observable_id"]}).get("stixCoreObject")})
+                    target = result["data"] or {}
+                    item["score_after"] = target.get("x_opencti_score")
+                    item["score_error"] = result["error"]
             return {
                 "data": {"draft_id": workspace, "draft": draft["data"], "changes": changes["data"],
                          "counts": dict(Counter(job["status"] for job in jobs)),
-                         "submitted_works": jobs, "work_ids_verified_against_draft": False},
+                         "submitted_works": jobs,
+                         "work_ids_verified_against_draft": bool(jobs) and all(j["work_identity_verified"] for j in jobs),
+                         "unconfirmed_submissions": [{"job_id": j["job_id"], "observable_id": j["observable_id"],
+                                                      "status": j["submission_status"]} for j in unresolved],
+                         "work_total": total,
+                         "next_work_cursor": str(offset + len(ids)) if work_ids is None and offset + len(ids) < total else None,
+                         "partial": bool(section_errors), "section_errors": section_errors},
                 "pagination": changes["pagination"],
             }
 
         return execute(operation)
+
+    @mcp.tool()
+    def get_draft_workflow_status(draft_id: str) -> dict:
+        """Read draft inventory, work progress and latest saved decision revision."""
+        from opencti_mcp.services.draft_workflow import DraftWorkflowService
+        return execute(lambda: {"data": DraftWorkflowService(factory, WorkflowStore.from_factory(factory)).status(
+            text_arg(draft_id, "draft_id", 128))})
+
+    @mcp.tool()
+    def reconcile_draft_ledger(
+        draft_id: str, decision_revision: int,
+        excluded: list[IoCInput] | None = None,
+        reviewed_changes: dict[str, str] | None = None,
+    ) -> dict:
+        """Run complete publication prechecks directly from the latest saved decision revision."""
+        from opencti_mcp.services.draft_workflow import DraftWorkflowService
+        return execute(lambda: {"data": DraftWorkflowService(factory, WorkflowStore.from_factory(factory)).reconcile(
+            text_arg(draft_id, "draft_id", 128), decision_revision,
+            [{"type": i.observable_type, "value": i.value} for i in excluded or []], reviewed_changes)})
+
+    @mcp.tool()
+    def generate_draft_report(
+        draft_id: str, decision_revision: int, offset: int = 0, limit: int = 100,
+    ) -> dict:
+        """Return paginated structured report rows from the saved ledger and current draft state."""
+        from opencti_mcp.services.draft_workflow import DraftWorkflowService
+        return execute(lambda: {"data": DraftWorkflowService(factory, WorkflowStore.from_factory(factory)).report(
+            text_arg(draft_id, "draft_id", 128), decision_revision, offset, limit)})
+
+    @mcp.tool()
+    def get_draft_decision_ledger(draft_id: str, revision: int | None = None) -> dict:
+        """Retrieve an immutable decision revision and its mutation/reconciliation sets."""
+        from opencti_mcp.services.draft_inventory import DraftInventory
+        def operation():
+            workspace = text_arg(draft_id, "draft_id", 128)
+            DraftInventory(factory).workspace(workspace)
+            store = WorkflowStore.from_factory(factory)
+            if store is None:
+                raise ToolError("WORKFLOW_STORE_REQUIRED", "Configure a persistent workflow database")
+            return {"data": store.decision_ledger(workspace, revision)}
+        return execute(operation)
+
+    @mcp.tool()
+    def get_draft_relationships(draft_id: str, limit: int = 100, cursor: str | None = None) -> dict:
+        """Read draft relationship endpoints directly, without main-context lookups."""
+        from opencti_mcp.services.draft_inventory import DraftInventory
+        return execute(lambda: DraftInventory(factory).page(
+            text_arg(draft_id, "draft_id", 128), "relationship", limit, cursor, True))
+
+    @mcp.tool()
+    def audit_draft_evidence(draft_id: str) -> dict:
+        """Match signed current-work artifacts against imported Notes and relationships."""
+        from opencti_mcp.services.draft_evidence import DraftEvidenceService
+        return execute(lambda: {"data": DraftEvidenceService(
+            factory, WorkflowStore.from_factory(factory)).inspect(text_arg(draft_id, "draft_id", 128))})
+
+    @mcp.tool()
+    def check_draft_hash_collisions(draft_id: str) -> dict:
+        """Inspect all file identity conflicts without changing OpenCTI."""
+        from opencti_mcp.services.hash_collisions import HashCollisionService
+        return execute(lambda: {"data": HashCollisionService(factory).inspect(
+            text_arg(draft_id, "draft_id", 128))})
 
     @mcp.tool()
     def reconcile_ioc_draft(
@@ -454,6 +576,9 @@ def register_draft_tools(mcp: MCPServer, factory) -> None:
                 operation = (row.get("draftVersion") or {}).get("draft_operation")
                 change = {"id": row["id"], "standard_id": row.get("standard_id"),
                           "type": kind, "operation": operation}
+                if operation in {"delete", "delete_linked"}:
+                    unexpected.append(change)
+                    continue
                 if operation == "update_linked":
                     linked.append(change)
                     continue
@@ -492,7 +617,8 @@ def register_draft_tools(mcp: MCPServer, factory) -> None:
                     markings = {item["definition"] for item in row.get("objectMarking") or []}
                     matches_expectations = (
                         (kind, value) not in blocked
-                        and expected_label in labels
+                        and (expected_label not in labels if expected.decision == "keep_without_label"
+                             else expected_label in labels)
                         and (expected.standard_id is None or row.get("standard_id") == expected.standard_id)
                         and (expected.score is None or row.get("x_opencti_score") == expected.score)
                         and set(expected.markings) <= markings
@@ -640,6 +766,73 @@ def register_draft_write_tools(mcp: MCPServer, service: WriteService) -> None:
         )})
 
     @mcp.tool()
+    def classify_ioc_draft(
+        draft_id: str, candidates: list[ClassificationCandidate], connector_id: str,
+        expected_revision: int = 0, dry_run: bool = True, confirm: bool = False,
+        policy_version: Literal["min-obr-v1", "min-obr-score-v1"] = "min-obr-v1",
+    ) -> dict:
+        """Classify staged candidates using the selected policy; persist on confirmed execution."""
+        from opencti_mcp.services.draft_classification import DraftClassificationService
+        def operation():
+            service._authorize(dry_run, confirm)
+            return {"data": DraftClassificationService(service.factory, service.workflow_store).classify(
+                service._validate_id(draft_id), [c.model_dump() for c in candidates],
+                service._validate_id(connector_id), expected_revision, dry_run, policy_version=policy_version)}
+        return execute(operation)
+
+    @mcp.tool()
+    def revise_draft_decisions(
+        draft_id: str, expected_revision: int, changes: list[ClassificationOverride],
+        authorization_reference: str, dry_run: bool = True, confirm: bool = False,
+    ) -> dict:
+        """Record explicit caller-supplied decisions in a new revision, not trusted human approval."""
+        from opencti_mcp.services.draft_classification import DraftClassificationService
+        def operation():
+            service._authorize(dry_run, confirm)
+            return {"data": DraftClassificationService(service.factory, service.workflow_store).revise(
+                service._validate_id(draft_id), expected_revision, [c.model_dump() for c in changes],
+                authorization_reference, dry_run)}
+        return execute(operation)
+
+    @mcp.tool()
+    def apply_draft_decisions(
+        draft_id: str, decision_revision: int, dry_run: bool = True, confirm: bool = False,
+        idempotency_key: str | None = None, preview_digest: str | None = None,
+    ) -> dict:
+        """Apply the latest ledger revision in bounded batches; never infer or remove artifacts."""
+        from opencti_mcp.services.draft_workflow import DraftDecisionApplier
+        return execute(lambda: {"data": DraftDecisionApplier(service).run(
+            draft_id, decision_revision, dry_run, confirm, idempotency_key, preview_digest)})
+
+    @mcp.tool()
+    def bulk_add_draft_labels(
+        draft_id: str, entity_ids: list[str], label_name: str = "min_obr",
+        dry_run: bool = True, confirm: bool = False,
+        idempotency_key: str | None = None, preview_digest: str | None = None,
+        decision_revision: int | None = None,
+    ) -> dict:
+        """Preview or label a bounded batch of active draft entities; verify readback."""
+        from opencti_mcp.services.draft_bulk_mutation import DraftBulkMutationService
+        return execute(lambda: {"data": DraftBulkMutationService(service).run(
+            draft_id, [{"kind": "entity", "id": i} for i in entity_ids], "label", label_name,
+            dry_run=dry_run, confirm=confirm, idempotency_key=idempotency_key, preview_digest=preview_digest,
+            decision_revision=decision_revision)})
+
+    @mcp.tool()
+    def bulk_remove_draft_entities(
+        draft_id: str, items: list[DraftChangeInput],
+        dry_run: bool = True, confirm: bool = False,
+        idempotency_key: str | None = None, preview_digest: str | None = None,
+        decision_revision: int | None = None,
+    ) -> dict:
+        """Revert a bounded batch of explicit draft changes, never main entities."""
+        from opencti_mcp.services.draft_bulk_mutation import DraftBulkMutationService
+        return execute(lambda: {"data": DraftBulkMutationService(service).run(
+            draft_id, [i.model_dump() for i in items], "remove", dry_run=dry_run,
+            confirm=confirm, idempotency_key=idempotency_key, preview_digest=preview_digest,
+            decision_revision=decision_revision)})
+
+    @mcp.tool()
     def remove_draft_entity(
         draft_id: str, entity_id: str, kind: Literal["entity", "relationship", "sighting"] = "entity",
         dry_run: bool = True, confirm: bool = False,
@@ -717,9 +910,63 @@ def register_draft_write_tools(mcp: MCPServer, service: WriteService) -> None:
 
 
     @mcp.tool()
-    def commit_draft(draft_id: str, dry_run: bool = True, confirm: bool = False) -> dict:
-        """Submit a draft for asynchronous validation and publication."""
-        return execute(lambda: {"data": service.commit_draft(draft_id, dry_run, confirm)})
+    def prepare_draft_ledger_publication(
+        draft_id: str, decision_revision: int,
+        excluded: list[IoCInput] | None = None,
+        reviewed_changes: dict[str, str] | None = None,
+        dry_run: bool = True, confirm: bool = False,
+        snapshot_digest: str | None = None,
+    ) -> dict:
+        """Prepare a plan bound to the latest ledger revision and successful reconciliation."""
+        from opencti_mcp.services.draft_workflow import DraftWorkflowService
+        def operation():
+            service._authorize(dry_run, confirm)
+            return {"data": DraftWorkflowService(service.factory, service.workflow_store).prepare_publication(
+                text_arg(draft_id, "draft_id", 128), decision_revision,
+                [{"type": i.observable_type, "value": i.value} for i in excluded or []],
+                reviewed_changes, dry_run, snapshot_digest)}
+        return execute(operation)
+
+    @mcp.tool()
+    def prepare_draft_publication(
+        draft_id: str, decisions: list[DraftDecision],
+        excluded: list[IoCInput] | None = None,
+        reviewed_changes: dict[str, str] | None = None,
+        label: str = "min_obr",
+        dry_run: bool = True, confirm: bool = False,
+    ) -> dict:
+        """Evaluate publication gates; persist the plan only on confirmed execution."""
+        from opencti_mcp.services.draft_publication import DraftPublicationService
+        def operation():
+            service._authorize(dry_run, confirm)
+            if not 1 <= len(decisions) <= 5000 or len(excluded or []) > 5000:
+                raise ToolError("INVALID_ARGUMENT", "Invalid decision or exclusion count")
+            guard = DraftPublicationService(service.factory, service.workflow_store)
+            args = (text_arg(draft_id, "draft_id", 128), [item.model_dump() for item in decisions],
+                    [item.model_dump() for item in excluded or []], reviewed_changes, label)
+            return {"data": guard.evaluate(*args) if dry_run else guard.prepare(*args)}
+        return execute(operation)
+
+    @mcp.tool()
+    def get_draft_publication_plan(draft_id: str, plan_id: str) -> dict:
+        """Read a stored publication plan, including its trusted approval state."""
+        def operation():
+            if service.workflow_store is None:
+                raise ToolError("WORKFLOW_STORE_REQUIRED", "Configure a persistent workflow database")
+            # Verify upstream workspace access, not only local storage identity.
+            response = service.factory.create().query(
+                "query PlanWorkspace($id: String!) { draftWorkspace(id: $id) { id } }",
+                {"id": draft_id})["data"]["draftWorkspace"]
+            if not response or response["id"] != draft_id:
+                raise ToolError("NOT_FOUND", "Draft is unavailable")
+            return {"data": service.workflow_store.plan(draft_id, plan_id)}
+        return execute(operation)
+
+    @mcp.tool()
+    def commit_draft(draft_id: str, dry_run: bool = True, confirm: bool = False,
+                     publication_plan_id: str | None = None) -> dict:
+        """Submit a draft; strict mode requires an independently approved current plan."""
+        return execute(lambda: {"data": service.commit_draft(draft_id, dry_run, confirm, publication_plan_id)})
 
     @mcp.tool()
     def discard_draft(draft_id: str, dry_run: bool = True, confirm: bool = False) -> dict:
